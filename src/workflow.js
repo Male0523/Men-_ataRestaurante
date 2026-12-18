@@ -1,5 +1,7 @@
 const ACTIVE_STATUSES = new Set(['Pendiente de confirmación', 'Confirmado', 'En preparación']);
 const EDITABLE_STATUSES = ACTIVE_STATUSES;
+const MENU_CANDIDATE_STATUSES = new Set(['Borrador', 'Pendiente de autorización', 'Rechazado', 'Aprobado y programado']);
+const MENU_REQUEST_PENDING = 'Pendiente';
 
 const asQuantity = (value, label = 'cantidad') => {
   const number = Number(value);
@@ -9,6 +11,20 @@ const asQuantity = (value, label = 'cantidad') => {
 
 const makeId = (prefix) => `${prefix}-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`}`;
 const clone = (value) => structuredClone(value);
+export function getBogotaISODate(value = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(value);
+  const part = (type) => parts.find((item) => item.type === type)?.value;
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
+function menuDateKey(date) {
+  return `ata-menu:${date}`;
+}
+
+function menuEvent(menu, type, at = new Date().toISOString(), details = {}) {
+  return { ...menu, history: [...(menu.history || []), { type, at, ...details }] };
+}
+
 const sumItemsByDish = (items = []) => items.reduce((map, item) => {
   map.set(item.dishId, (map.get(item.dishId) || 0) + asQuantity(item.qty));
   return map;
@@ -40,6 +56,7 @@ function normalizeOrder(order) {
     total,
     status: order.status || 'Pendiente de confirmación',
     inventoryDate: order.inventoryDate || order.menuSnapshot?.date || order.date || '',
+    menuDateId: order.menuDateId || order.menuSnapshot?.menuDateId || null,
     history: Array.isArray(order.history) ? order.history : [],
     originalSnapshot: order.originalSnapshot || { items: clone(items), total }
   };
@@ -118,15 +135,29 @@ export function migrateWorkflow({ catalog = [], menus = [], orders = [], invento
     }
   }
 
-  const normalizedMenus = menus.map((menu) => ({
+  let normalizedMenus = menus.map((menu) => ({
     ...menu,
-    seriesId: menu.seriesId || menu.parentId || menu.id,
+    seriesId: menu.seriesId || menu.dateKey || menu.parentId || menu.id,
+    dateKey: menu.dateKey || menu.menuDateId || menuDateKey(menu.date),
+    menuDateId: menu.menuDateId || menu.dateKey || menuDateKey(menu.date),
     version: Number(menu.version) || 1,
     items: snapshotMenuItems(menu, catalog),
     publishedSnapshot: menu.publishedSnapshot ? snapshotMenuItems({ items: menu.publishedSnapshot }, catalog) : menu.publishedSnapshot,
     dishIds: (menu.dishIds || menu.items?.map((item) => item.dishId || item.id) || []).slice(),
-    history: Array.isArray(menu.history) ? menu.history : []
+    history: Array.isArray(menu.history) ? menu.history : [],
+    authorizationRequests: Array.isArray(menu.authorizationRequests) ? menu.authorizationRequests : []
   }));
+  for (const date of new Set(normalizedMenus.map((menu) => menu.date).filter(Boolean))) {
+    const dated = normalizedMenus.filter((menu) => menu.date === date);
+    const latest = (rows) => rows.slice().sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1) || String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0];
+    const currentPublished = latest(dated.filter((menu) => menu.status === 'Publicado'));
+    const currentPending = latest(dated.filter((menu) => menu.status === 'Pendiente de autorización'));
+    normalizedMenus = normalizedMenus.map((menu) => {
+      if (menu.status === 'Publicado' && currentPublished && menu.id !== currentPublished.id) return { ...menu, status: 'Reemplazado', replacedBy: currentPublished.id, history: [...menu.history, { type: 'Migración: publicación duplicada consolidada', at: new Date().toISOString(), replacedBy: currentPublished.id }] };
+      if (menu.status === 'Pendiente de autorización' && currentPending && menu.id !== currentPending.id) return { ...menu, status: 'Reemplazado', replacedBy: currentPending.id, authorizationRequests: menu.authorizationRequests.map((request) => request.status === 'Pendiente' ? { ...request, status: 'Reemplazada', replacedAt: new Date().toISOString(), replacedBy: currentPending.id, reason: 'Solicitud duplicada consolidada durante migración.' } : request), history: [...menu.history, { type: 'Migración: solicitud duplicada consolidada', at: new Date().toISOString(), replacedBy: currentPending.id }] };
+      return menu;
+    });
+  }
 
   const approvedMenus = normalizedMenus.filter((menu) => menu.authorized && ['Publicado', 'Finalizado'].includes(menu.status) && menu.date);
   const seedDate = approvedMenus.find((menu) => menu.status === 'Publicado')?.date || normalizedOrders[0]?.inventoryDate || new Date().toISOString().slice(0, 10);
@@ -181,7 +212,7 @@ export function migrateWorkflow({ catalog = [], menus = [], orders = [], invento
 }
 
 export function getApprovedMenuForDate(workflow, date) {
-  return workflow.menus.filter((menu) => menu.date === date && menu.authorized && ['Publicado', 'Finalizado'].includes(menu.status) && (menu.publishedAt || menu.status === 'Publicado'))
+  return workflow.menus.filter((menu) => menu.date === date && menu.authorized && ['Publicado', 'Finalizado', 'Aprobado y programado', 'Retirado', 'Reemplazado'].includes(menu.status) && (menu.publishedAt || ['Publicado', 'Finalizado', 'Aprobado y programado'].includes(menu.status)))
     .sort((a, b) => Number(b.status === 'Publicado') - Number(a.status === 'Publicado') || (Number(b.version) || 1) - (Number(a.version) || 1))[0] || null;
 }
 
@@ -212,7 +243,7 @@ export function getInventoryMenuDishes(workflow, date) {
 }
 
 export function getDefaultInventoryDate(workflow) {
-  return getActiveMenu(workflow)?.date || Object.keys(workflow.inventoryDays || {}).sort().at(-1) || new Date().toISOString().slice(0, 10);
+  return getActiveMenu(workflow)?.date || Object.keys(workflow.inventoryDays || {}).sort().at(-1) || getBogotaISODate();
 }
 
 function ensureInventoryDay(workflow, date) {
@@ -273,8 +304,9 @@ function withMovements(workflow, movements, update = {}) {
 
 export function createOrder(workflow, input) {
   if (workflow.orders.some((order) => order.id === input.id)) throw new Error('Ya existe un pedido con ese identificador.');
-  const order = normalizeOrder({ ...input, status: 'Pendiente de confirmación', createdAt: input.createdAt || new Date().toISOString() });
+  const order = normalizeOrder({ ...input, menuId: input.menuId || input.menuSnapshot?.id || null, menuVersion: input.menuVersion || input.menuSnapshot?.version || null, menuDateId: input.menuDateId || input.menuSnapshot?.menuDateId || null, status: 'Pendiente de confirmación', createdAt: input.createdAt || new Date().toISOString() });
   if (!order.inventoryDate) throw new Error('El pedido necesita una fecha de inventario.');
+  if (order.inventoryDate !== getBogotaISODate() || !getActiveMenu(workflow)) throw new Error('El menú público no está disponible para la fecha actual.');
   const menu = getApprovedMenuForDate(workflow, order.inventoryDate);
   if (!menu) throw new Error('No existe un menú aprobado para la fecha del pedido.');
   const allowed = new Set((menu.publishedSnapshot || menu.items || []).filter((item) => item.active && item.menuAvailable).map((item) => item.dishId));
@@ -456,53 +488,143 @@ function normalizeMenuForm(form, catalog) {
     objectPosition: item.objectPosition || 'center'
   }));
   if (!String(form.title || '').trim() || !items.some((item) => item.menuAvailable)) throw new Error('El menú necesita un título y al menos un plato disponible.');
-  return { title: String(form.title).trim(), date: String(form.date || ''), notes: String(form.notes || '').trim(), items, dishIds: items.map((item) => item.dishId) };
+  const date = String(form.date || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Selecciona una fecha válida para el menú.');
+  return { title: String(form.title).trim(), date, dateKey: menuDateKey(date), menuDateId: menuDateKey(date), notes: String(form.notes || '').trim(), items, dishIds: items.map((item) => item.dishId) };
 }
 
 export function saveMenuDraft(workflow, form, menuId = null) {
   const normalized = normalizeMenuForm(form, workflow.catalog);
   const source = menuId && workflow.menus.find((item) => item.id === menuId);
-  if (source && source.status !== 'Borrador' && source.status !== 'Pendiente de autorización') {
-    const siblings = workflow.menus.filter((item) => item.seriesId === source.seriesId);
-    const version = Math.max(...siblings.map((item) => Number(item.version) || 1)) + 1;
-    const draft = { ...clone(source), ...normalized, id: makeId('menu'), seriesId: source.seriesId, version, status: 'Borrador', authorized: false, authorizedAt: null, requestedAt: null, publishedAt: null, history: [] };
-    return { ...workflow, menus: [draft, ...workflow.menus] };
-  }
+  if (source && normalized.date !== source.date) throw new Error('La fecha identifica el menú y no puede cambiarse. Crea un menú para otra fecha.');
+  const dateEntries = workflow.menus.filter((item) => item.date === normalized.date);
+  if (!source && dateEntries.length) throw new Error('Ya existe un menú para esta fecha. Edita el menú existente.');
   if (source) {
-    return { ...workflow, menus: workflow.menus.map((item) => item.id === menuId ? {
-      ...item,
-      ...normalized,
-      ...(item.status === 'Pendiente de autorización' ? { status: 'Borrador', authorized: false, requestedAt: null } : {}),
-      updatedAt: new Date().toISOString()
-    } : item) };
+    if (!MENU_CANDIDATE_STATUSES.has(source.status) && !['Publicado', 'Finalizado', 'Retirado', 'Reemplazado'].includes(source.status)) throw new Error('Este estado no permite crear una versión nueva.');
+    const siblings = dateEntries;
+    const version = Math.max(0, ...siblings.map((item) => Number(item.version) || 1)) + 1;
+    const now = new Date().toISOString();
+    const draft = { ...clone(source), ...normalized, id: makeId('menu'), seriesId: source.seriesId || source.dateKey || menuDateKey(source.date), version, status: 'Borrador', authorized: false, authorizedAt: null, requestedAt: null, publishedAt: null, authorizationRequests: [], history: [{ type: 'Versión creada', at: now, fromVersion: source.version, sourceMenuId: source.id }] };
+    const menus = workflow.menus.map((item) => {
+      if (item.date !== normalized.date) return item;
+      if (item.status === 'Pendiente de autorización') {
+        const requests = (item.authorizationRequests || []).map((request) => request.status === MENU_REQUEST_PENDING ? { ...request, status: 'Reemplazada', replacedAt: now, replacedBy: draft.id, reason: 'Se guardó una versión más reciente.' } : request);
+        return menuEvent({ ...item, authorizationRequests: requests, status: 'Reemplazado', replacedBy: draft.id }, 'Versión reemplazada', now, { replacedBy: draft.id });
+      }
+      if (item.status === 'Borrador' || item.status === 'Rechazado' || item.status === 'Aprobado y programado') return menuEvent({ ...item, status: 'Reemplazado', authorized: false, replacedBy: draft.id }, 'Versión reemplazada', now, { replacedBy: draft.id });
+      return item;
+    });
+    return { ...workflow, menus: [draft, ...menus] };
   }
   const id = makeId('menu');
-  const menu = { ...normalized, id, seriesId: id, version: 1, status: 'Borrador', authorized: false, authorizedAt: null, history: [] };
+  const menu = { ...normalized, id, seriesId: normalized.dateKey, version: 1, status: 'Borrador', authorized: false, authorizedAt: null, authorizationRequests: [], history: [{ type: 'Borrador creado', at: new Date().toISOString() }] };
   return { ...workflow, menus: [menu, ...workflow.menus] };
 }
 
 export function requestMenuAuthorization(workflow, menuId) {
   const menu = workflow.menus.find((item) => item.id === menuId);
   if (!menu || menu.status !== 'Borrador' || !menu.items.some((item) => item.menuAvailable)) throw new Error('Solo un borrador con platos disponibles puede solicitar autorización.');
-  return { ...workflow, menus: workflow.menus.map((item) => item.id === menuId ? { ...item, status: 'Pendiente de autorización', requestedAt: new Date().toISOString() } : item) };
+  if (workflow.menus.some((item) => item.date === menu.date && item.status === 'Pendiente de autorización')) throw new Error('Ya existe una solicitud pendiente para esta fecha.');
+  if (menu.date < getBogotaISODate()) throw new Error('No se pueden solicitar menús con fecha pasada.');
+  const now = new Date().toISOString();
+  const request = { id: makeId('request'), status: MENU_REQUEST_PENDING, requestedAt: now };
+  return { ...workflow, menus: workflow.menus.map((item) => item.id === menuId ? menuEvent({ ...item, status: 'Pendiente de autorización', requestedAt: now, authorizationRequests: [...(item.authorizationRequests || []), request] }, 'Autorización solicitada', now, { requestId: request.id }) : item) };
 }
 
 export function publishMenu(workflow, menuId) {
   const menu = workflow.menus.find((item) => item.id === menuId);
   if (!menu || menu.status !== 'Pendiente de autorización') throw new Error('El menú debe tener una solicitud de autorización pendiente.');
-  const menus = workflow.menus.map((item) => {
-    if (item.id === menuId) return { ...item, status: 'Publicado', authorized: true, authorizedAt: new Date().toISOString(), publishedAt: new Date().toISOString(), publishedSnapshot: clone(item.items) };
-    if (item.status === 'Publicado') return { ...item, status: 'Finalizado' };
+  if (workflow.menus.some((item) => item.date === menu.date && item.version > menu.version)) throw new Error('Esta solicitud fue reemplazada por una versión más reciente.');
+  const pending = (menu.authorizationRequests || []).some((request) => request.status === MENU_REQUEST_PENDING);
+  if (!pending) throw new Error('La solicitud ya no está pendiente de decisión.');
+  if (menu.date < getBogotaISODate()) throw new Error('No se puede autorizar un menú con fecha pasada.');
+  const now = new Date().toISOString();
+  const status = menu.date > getBogotaISODate() ? 'Aprobado y programado' : 'Publicado';
+  let menus = workflow.menus.map((item) => {
+    if (item.id === menuId) return menuEvent({ ...item, status, authorized: true, authorizedAt: now, publishedAt: status === 'Publicado' ? now : null, publishedSnapshot: clone(item.items), authorizationRequests: (item.authorizationRequests || []).map((request) => request.status === MENU_REQUEST_PENDING ? { ...request, status: 'Aprobada', decidedAt: now } : request) }, status === 'Publicado' ? 'Autorizado y publicado' : 'Autorizado y programado', now);
+    if (status === 'Publicado' && item.date === menu.date && item.status === 'Publicado') return menuEvent({ ...item, status: 'Reemplazado', authorized: true, replacedBy: menuId }, 'Publicación reemplazada', now, { replacedBy: menuId });
     return item;
   });
   const published = menus.find((item) => item.id === menuId);
   const inventoryDays = { ...(workflow.inventoryDays || {}) };
-  if (published.date && !inventoryDays[published.date]) inventoryDays[published.date] = makeInventoryDay(published, published.date);
+  if (status === 'Publicado') inventoryDays[menu.date] = reconcileMenuInventoryDay(inventoryDays[menu.date], published, menu.date);
   return { ...workflow, menus, inventoryDays };
 }
 
-export function getActiveMenu(workflow) {
-  return workflow.menus.find((menu) => menu.status === 'Publicado' && menu.authorized) || null;
+function reconcileMenuInventoryDay(existing, menu, date) {
+  if (!existing) return makeInventoryDay(menu, date);
+  const opening = { ...existing.opening };
+  for (const item of menu.publishedSnapshot || menu.items || []) if (!opening[item.dishId]) opening[item.dishId] = { prepared: 0, manualReserved: 0, manualSold: 0, waste: 0 };
+  return { ...existing, menuId: menu.id, menuDateId: menu.menuDateId || menuDateKey(date), menuVersion: menu.version, menuSnapshot: clone(menu.publishedSnapshot || menu.items || []), opening };
+}
+
+export function rejectMenuAuthorization(workflow, menuId, reason) {
+  const menu = workflow.menus.find((item) => item.id === menuId);
+  if (!menu || menu.status !== 'Pendiente de autorización' || !String(reason || '').trim()) throw new Error('Indica un motivo para rechazar la solicitud pendiente.');
+  const now = new Date().toISOString();
+  return { ...workflow, menus: workflow.menus.map((item) => item.id === menuId ? menuEvent({ ...item, status: 'Rechazado', authorized: false, authorizationRequests: (item.authorizationRequests || []).map((request) => request.status === MENU_REQUEST_PENDING ? { ...request, status: 'Rechazada', decidedAt: now, reason: String(reason).trim() } : request) }, 'Solicitud rechazada', now, { reason: String(reason).trim() }) : item) };
+}
+
+export function getMenuDeleteBlockReason(workflow, menuId) {
+  const menu = workflow.menus.find((item) => item.id === menuId);
+  if (!menu) return 'No se encontró el menú.';
+  if (!['Borrador', 'Pendiente de autorización', 'Rechazado'].includes(menu.status)) return 'Este estado conserva historial y no permite eliminación definitiva.';
+  const orders = workflow.orders.filter((order) => order.menuId === menu.id || order.menuSnapshot?.id === menu.id || ((order.menuDateId || order.menuSnapshot?.menuDateId) === menu.menuDateId && Number(order.menuVersion || order.menuSnapshot?.version) === Number(menu.version)));
+  if (orders.length) return `El menú tiene ${orders.length} pedido(s) asociado(s).`;
+  const day = workflow.inventoryDays?.[menu.date];
+  if (day?.menuId === menu.id || day?.menuDateId === menu.menuDateId) return 'El menú tiene un registro de inventario asociado.';
+  if (workflow.inventoryMovements.some((movement) => movement.menuId === menu.id || movement.menuDateId === menu.menuDateId)) return 'El menú tiene movimientos de inventario asociados.';
+  return '';
+}
+
+export function deleteMenuVersion(workflow, menuId) {
+  const reason = getMenuDeleteBlockReason(workflow, menuId);
+  if (reason) throw new Error(reason);
+  return { ...workflow, menus: workflow.menus.filter((menu) => menu.id !== menuId) };
+}
+
+export function cancelMenuSchedule(workflow, menuId) {
+  const menu = workflow.menus.find((item) => item.id === menuId);
+  if (!menu || menu.status !== 'Aprobado y programado') throw new Error('Solo se puede cancelar un menú aprobado y programado.');
+  const now = new Date().toISOString();
+  return { ...workflow, menus: workflow.menus.map((item) => item.id === menuId ? menuEvent({ ...item, status: 'Retirado', authorized: false, cancelledScheduleAt: now }, 'Programación cancelada', now) : item) };
+}
+
+export function retirePublishedMenu(workflow, menuId) {
+  const menu = workflow.menus.find((item) => item.id === menuId);
+  if (!menu || menu.status !== 'Publicado') throw new Error('Solo se puede retirar una publicación vigente.');
+  const now = new Date().toISOString();
+  return { ...workflow, menus: workflow.menus.map((item) => item.id === menuId ? menuEvent({ ...item, status: 'Retirado', authorized: false, withdrawnAt: now }, 'Publicación retirada', now) : item) };
+}
+
+export function activateScheduledMenus(workflow, now = new Date()) {
+  const today = getBogotaISODate(now);
+  let changed = false;
+  let menus = workflow.menus.map((item) => {
+    if (item.status === 'Aprobado y programado' && item.date < today) { changed = true; return menuEvent({ ...item, status: 'Finalizado', missedActivationAt: now.toISOString() }, 'Activación omitida; la fecha ya pasó', now.toISOString()); }
+    if (item.status === 'Aprobado y programado' && item.date === today) {
+      changed = true;
+      return menuEvent({ ...item, status: 'Publicado', publishedAt: now.toISOString() }, 'Menú programado activado', now.toISOString());
+    }
+    if (item.status === 'Publicado' && item.date < today) { changed = true; return menuEvent({ ...item, status: 'Finalizado' }, 'Jornada finalizada', now.toISOString()); }
+    return item;
+  });
+  if (!changed) return workflow;
+  const dates = new Set(menus.filter((item) => item.status === 'Publicado' && item.date === today).map((item) => item.date));
+  for (const date of dates) {
+    const versions = menus.filter((item) => item.date === date && item.status === 'Publicado').sort((a, b) => Number(b.version) - Number(a.version));
+    const [winner, ...duplicates] = versions;
+    if (winner) menus = menus.map((item) => duplicates.some((duplicate) => duplicate.id === item.id) ? menuEvent({ ...item, status: 'Reemplazado' }, 'Publicación sustituida al activar programación', now.toISOString(), { replacedBy: winner.id }) : item);
+  }
+  const inventoryDays = { ...(workflow.inventoryDays || {}) };
+  const active = menus.find((item) => item.date === today && item.status === 'Publicado' && item.authorized);
+  if (active) inventoryDays[today] = reconcileMenuInventoryDay(inventoryDays[today], active, today);
+  return { ...workflow, menus, inventoryDays };
+}
+
+export function getActiveMenu(workflow, now = new Date()) {
+  const today = getBogotaISODate(now);
+  return workflow.menus.filter((menu) => menu.status === 'Publicado' && menu.authorized && menu.date === today).sort((a, b) => Number(b.version) - Number(a.version))[0] || null;
 }
 
 export function getPublicMenuDishes(workflow) {

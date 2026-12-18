@@ -12,7 +12,7 @@ import {
   CartesianGrid, AreaChart, Area, PieChart, Pie, Cell
 } from 'recharts';
 import { buildReportData, exportReportExcel, exportReportPdf, formatPeriodLabel, getPeriodBounds, isDemoOrder } from './src/reporting.js';
-import { adjustDailyInventory, calculateInventory, cancelDeliveredOrder, changeOrderStatus, createOrder, editOrder, getActiveMenu, getApprovedMenuForDate, getInventoryMenuDishes, getPublicMenuDishes, migrateWorkflow, publishMenu, requestMenuAuthorization, saveDish, saveMenuDraft, selectCatalog } from './src/workflow.js';
+import { activateScheduledMenus, adjustDailyInventory, calculateInventory, cancelDeliveredOrder, cancelMenuSchedule, changeOrderStatus, createOrder, deleteMenuVersion, editOrder, getActiveMenu, getApprovedMenuForDate, getBogotaISODate, getInventoryMenuDishes, getMenuDeleteBlockReason, getPublicMenuDishes, migrateWorkflow, publishMenu, rejectMenuAuthorization, requestMenuAuthorization, retirePublishedMenu, saveDish, saveMenuDraft, selectCatalog } from './src/workflow.js';
 
 // --- STORAGE KEYS ---
 const STORAGE_KEYS = {
@@ -31,8 +31,7 @@ const formatCOP = (val) => {
 };
 
 const todayISO = () => {
-  const d = new Date();
-  return d.toISOString().split('T')[0];
+  return getBogotaISODate();
 };
 
 const formatDateReadable = (iso) => {
@@ -286,17 +285,17 @@ const loadWorkflow = () => {
     const stored = localStorage.getItem(STORAGE_KEYS.WORKFLOW);
     if (stored) {
       const parsed = JSON.parse(stored);
-      if (parsed?.schemaVersion === 3 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus) && parsed.inventoryDays) return parsed;
-      if (parsed?.schemaVersion === 2 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus)) return migrateWorkflow(parsed);
+      if (parsed?.schemaVersion === 3 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus) && parsed.inventoryDays) return activateScheduledMenus(parsed);
+      if (parsed?.schemaVersion === 2 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus)) return activateScheduledMenus(migrateWorkflow(parsed));
     }
   } catch (error) {
     console.error('No fue posible leer el flujo guardado de inventario y pedidos:', error);
   }
-      return migrateWorkflow({
+    return activateScheduledMenus(migrateWorkflow({
     catalog: loadState(STORAGE_KEYS.CATALOG, DEFAULT_CATALOG),
     menus: loadState(STORAGE_KEYS.MENUS, DEFAULT_MENUS),
     orders: loadState(STORAGE_KEYS.ORDERS, DEFAULT_ORDERS)
-  });
+    }));
 };
 
 // --- BOTANICAL DECOR SVG ---
@@ -419,6 +418,19 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    const refreshSchedule = () => commitWorkflow((current) => activateScheduledMenus(current));
+    refreshSchedule();
+    const interval = window.setInterval(refreshSchedule, 60_000);
+    window.addEventListener('focus', refreshSchedule);
+    document.addEventListener('visibilitychange', refreshSchedule);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refreshSchedule);
+      document.removeEventListener('visibilitychange', refreshSchedule);
+    };
+  }, []);
+
   // Cart State (Customer)
   const [cart, setCart] = useState([]);
   const [cartOpen, setCartOpen] = useState(false);
@@ -522,7 +534,8 @@ export default function App() {
         ...newOrder,
         menuId: menu.id,
         menuVersion: menu.version,
-        menuSnapshot: { id: menu.id, title: menu.title, version: menu.version, date: menu.date }
+        menuDateId: menu.menuDateId,
+        menuSnapshot: { id: menu.id, title: menu.title, version: menu.version, date: menu.date, menuDateId: menu.menuDateId }
       });
     });
     if (!saved) return;
@@ -555,6 +568,10 @@ export default function App() {
   const saveMenuRecord = (form, menuId) => commitWorkflow((current) => saveMenuDraft(current, form, menuId), 'Borrador de menú guardado.');
   const requestMenuApproval = (menuId) => commitWorkflow((current) => requestMenuAuthorization(current, menuId), 'Solicitud de autorización registrada.');
   const publishMenuVersion = (menuId) => commitWorkflow((current) => publishMenu(current, menuId), 'Menú autorizado y publicado.');
+  const rejectMenuRequest = (menuId, reason) => commitWorkflow((current) => rejectMenuAuthorization(current, menuId, reason), 'Solicitud rechazada con motivo registrado.');
+  const cancelMenuProgram = (menuId) => commitWorkflow((current) => cancelMenuSchedule(current, menuId), 'Programación cancelada; se conservó el historial.');
+  const withdrawMenuPublication = (menuId) => commitWorkflow((current) => retirePublishedMenu(current, menuId), 'Publicación retirada; se conservó el historial.');
+  const removeMenuVersion = (menuId) => commitWorkflow((current) => deleteMenuVersion(current, menuId), 'Menú eliminado.');
   const saveOrderRecord = (orderId, changes, options) => commitWorkflow((current) => editOrder(current, orderId, changes, options), 'Pedido actualizado con trazabilidad.');
   const cancelDeliveryRecord = (orderId, reason) => commitWorkflow((current) => cancelDeliveredOrder(current, orderId, reason), 'Cancelación excepcional registrada y entrega revertida.');
   const saveDailyInventory = (date, dishId, field, value) => commitWorkflow((current) => adjustDailyInventory(current, date, dishId, field, value), 'Inventario del día actualizado.');
@@ -774,6 +791,11 @@ export default function App() {
                 saveMenu={saveMenuRecord}
                 requestApproval={requestMenuApproval}
                 publishMenu={publishMenuVersion}
+                rejectMenu={rejectMenuRequest}
+                cancelSchedule={cancelMenuProgram}
+                retireMenu={withdrawMenuPublication}
+                deleteMenu={removeMenuVersion}
+                getDeleteBlockReason={(menuId) => getMenuDeleteBlockReason(workflowRef.current, menuId)}
                 showToast={showToast}
                 setAdminTab={setAdminTab}
               />
@@ -1765,11 +1787,14 @@ function KpiCard({ title, value, subtitle, accent, warn }) {
 // ==========================================
 // ADMIN MODULE 2: GESTIÓN DE MENÚS
 // ==========================================
-function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, showToast, setAdminTab }) {
+function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, rejectMenu, cancelSchedule, retireMenu, deleteMenu, getDeleteBlockReason, showToast, setAdminTab }) {
   const emptyForm = { title: '', date: todayISO(), notes: '', items: [] };
   const [creating, setCreating] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [form, setForm] = useState(emptyForm);
+  const [confirmAction, setConfirmAction] = useState(null);
+  const [rejectTarget, setRejectTarget] = useState(null);
+  const [rejectReason, setRejectReason] = useState('');
 
   const startEdit = (menu) => {
     setEditingId(menu.id);
@@ -1779,6 +1804,10 @@ function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, sh
 
   const handleSave = (event) => {
     event.preventDefault();
+    if (!editingId && menus.some(menu => menu.date === form.date)) {
+      showToast('Ya existe un menú para esta fecha. Edita el menú existente.', 'error');
+      return;
+    }
     if (saveMenu(form, editingId)) {
       setCreating(false);
       setEditingId(null);
@@ -1802,6 +1831,12 @@ function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, sh
     ...previous,
     items: previous.items.map((item) => item.dishId === dishId ? { ...item, [field]: value } : item)
   }));
+
+  const groupedMenus = Object.values(menus.reduce((groups, menu) => {
+    const key = menu.menuDateId || menu.dateKey || `ata-menu:${menu.date}`;
+    (groups[key] ||= []).push(menu);
+    return groups;
+  }, {})).map(group => group.sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1)));
 
   return (
     <div className="space-y-6">
@@ -1843,9 +1878,11 @@ function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, sh
               <input
                 type="date"
                 value={form.date}
+                disabled={Boolean(editingId)}
                 onChange={e => setForm({ ...form, date: e.target.value })}
-                className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm"
+                className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm disabled:bg-stone-100 disabled:text-stone-500"
               />
+              {editingId && <p className="mt-1 text-[11px] text-stone-500">La fecha define la identidad del menú y se conserva entre versiones.</p>}
             </div>
           </div>
           <div>
@@ -1912,16 +1949,25 @@ function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, sh
       )}
 
       <div className="grid gap-4">
-        {menus.map(menu => (
+        {groupedMenus.map(group => {
+          const live = group.find(menu => menu.status === 'Publicado');
+          const candidate = group.find(menu => ['Borrador', 'Pendiente de autorización', 'Rechazado', 'Aprobado y programado'].includes(menu.status));
+          return <section key={group[0].menuDateId || group[0].dateKey || group[0].date} className="overflow-hidden rounded-2xl border border-[#C9A461]/40 bg-[#F8F2E8]">
+          <header className="flex flex-col gap-1 border-b border-[#C9A461]/30 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+            <h3 className="font-bold text-[#3D0808]">Jornada · {formatDateReadable(group[0].date)}</h3>
+            <div className="flex flex-wrap gap-2 text-xs">{live && <span className="rounded-full bg-emerald-100 px-2.5 py-1 font-semibold text-emerald-800">Vigente v{live.version}</span>}{candidate && <span className="rounded-full bg-violet-100 px-2.5 py-1 font-semibold text-violet-800">Última versión v{candidate.version} · {candidate.status}</span>}{!live && !candidate && <span className="text-stone-500">Solo historial</span>}</div>
+          </header>
+          <div className="grid gap-3 p-3 sm:p-4">{group.map(menu => (
           <div key={menu.id} className="bg-white rounded-2xl border border-stone-200 p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="font-bold text-[#3D0808] text-base">{menu.title}</h3>
+                <h3 className="font-bold text-[#3D0808] text-base">{formatDateReadable(menu.date)}</h3>
                 <StatusBadge status={menu.status} />
                 <span className="text-xs px-2 py-0.5 rounded bg-stone-100 text-stone-600 font-mono">v{menu.version}</span>
               </div>
+              <p className="text-sm font-semibold text-stone-700">{menu.title}</p>
               <p className="text-xs text-stone-500">
-                Vigencia: {formatDateReadable(menu.date)} • {(menu.items || []).length} platos en esta versión
+                {formatDateReadable(menu.date)} • {(menu.items || []).length} platos • Identidad {menu.menuDateId || menu.dateKey || `ata-menu:${menu.date}`}
               </p>
               <p className="text-xs text-stone-500">{menu.notes || 'Sin descripción'}</p>
               {menu.requestedAt && <p className="text-xs text-blue-700">Solicitud enviada: {new Date(menu.requestedAt).toLocaleString('es-CO')}</p>}
@@ -1930,9 +1976,13 @@ function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, sh
                   <ShieldCheck className="w-3.5 h-3.5" /> Autorizado oficialmente para publicación y exportación PNG
                 </p>
               )}
+              {menu.authorizationRequests?.some(request => request.status === 'Pendiente') && <p className="text-xs text-violet-700 font-medium">Existe una solicitud de autorización pendiente</p>}
+              {menu.status === 'Publicado' && <p className="text-xs text-emerald-700 font-medium">Versión vigente para esta jornada</p>}
+              {menu.status === 'Aprobado y programado' && <p className="text-xs text-blue-700 font-medium">Se activa al consultar la aplicación en su fecha · no corre con el navegador cerrado</p>}
+              {(menu.history || []).length > 0 && <details className="pt-1 text-xs text-stone-600"><summary className="cursor-pointer font-semibold">Historial de versión ({menu.history.length})</summary><ul className="mt-2 space-y-1">{menu.history.slice().reverse().map((entry, index) => <li key={`${entry.at}-${index}`}>{entry.type} · {new Date(entry.at).toLocaleString('es-CO')}{entry.reason ? ` · ${entry.reason}` : ''}</li>)}</ul></details>}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {['Borrador', 'Finalizado'].includes(menu.status) && (
+              {['Borrador', 'Rechazado', 'Aprobado y programado'].includes(menu.status) && (
                 <button onClick={() => startEdit(menu)} className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 text-xs font-semibold flex items-center gap-1.5">
                   <FileText className="w-4 h-4" /> Editar menú
                 </button>
@@ -1943,10 +1993,19 @@ function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, sh
                 </button>
               )}
               {menu.status === 'Pendiente de autorización' && (
+                <>
+                <button onClick={() => startEdit(menu)} className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 text-xs font-semibold flex items-center gap-1.5"><FileText className="w-4 h-4" /> Editar menú</button>
                 <button onClick={() => publishMenu(menu.id)} className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4" /> Autorizar y publicar
+                  <ShieldCheck className="w-4 h-4" /> {menu.date > todayISO() ? 'Autorizar y programar' : 'Autorizar y publicar'}
                 </button>
+                <button onClick={() => { setRejectTarget(menu); setRejectReason(''); }} className="px-4 py-2 rounded-xl border border-red-300 text-red-700 text-xs font-semibold">Rechazar</button>
+                </>
               )}
+              {menu.status === 'Borrador' && <button onClick={() => setConfirmAction({ menu, kind: 'delete' })} className="px-4 py-2 rounded-xl border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-1.5"><Trash2 className="w-4 h-4" /> Eliminar menú</button>}
+              {menu.status === 'Pendiente de autorización' && <button onClick={() => setConfirmAction({ menu, kind: 'delete' })} className="px-4 py-2 rounded-xl border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-1.5"><Trash2 className="w-4 h-4" /> Retirar solicitud y eliminar</button>}
+              {menu.status === 'Rechazado' && <button onClick={() => setConfirmAction({ menu, kind: 'delete' })} className="px-4 py-2 rounded-xl border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-1.5"><Trash2 className="w-4 h-4" /> Eliminar menú</button>}
+              {menu.status === 'Aprobado y programado' && <button onClick={() => setConfirmAction({ menu, kind: 'cancel' })} className="px-4 py-2 rounded-xl border border-amber-300 text-amber-800 text-xs font-semibold">Cancelar programación</button>}
+              {menu.status === 'Publicado' && <button onClick={() => setConfirmAction({ menu, kind: 'retire' })} className="px-4 py-2 rounded-xl border border-red-200 text-red-700 text-xs font-semibold">Retirar publicación</button>}
               {menu.status === 'Publicado' && (
                 <>
                   <button onClick={() => startEdit(menu)} className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 text-xs font-semibold flex items-center gap-1.5">
@@ -1963,8 +2022,12 @@ function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, sh
               )}
             </div>
           </div>
-        ))}
+          ))}</div>
+        </section>;
+        })}
       </div>
+      {confirmAction && <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="menu-confirm-title"><div className="w-full max-w-md rounded-2xl bg-[#FDF9F2] p-5 shadow-2xl"><h3 id="menu-confirm-title" className="text-lg font-bold text-[#3D0808]">{confirmAction.kind === 'delete' ? 'Confirmar eliminación' : confirmAction.kind === 'cancel' ? 'Cancelar programación' : 'Retirar publicación'}</h3><p className="mt-2 text-sm text-stone-700"><strong>{formatDateReadable(confirmAction.menu.date)} · {confirmAction.menu.title}</strong></p><p className="mt-2 text-sm text-stone-600">{confirmAction.kind === 'delete' ? (getDeleteBlockReason(confirmAction.menu.id) || 'Se eliminará este registro. No se borrarán pedidos, inventario ni movimientos.') : 'Se conservará la versión y su historial.'}</p><div className="mt-5 flex flex-wrap justify-end gap-2"><button onClick={() => setConfirmAction(null)} className="min-h-11 rounded-xl border border-stone-300 px-4 text-sm font-semibold">Volver</button><button disabled={confirmAction.kind === 'delete' && Boolean(getDeleteBlockReason(confirmAction.menu.id))} onClick={() => { const { menu, kind } = confirmAction; const ok = kind === 'delete' ? deleteMenu(menu.id) : kind === 'cancel' ? cancelSchedule(menu.id) : retireMenu(menu.id); if (ok) setConfirmAction(null); }} className="min-h-11 rounded-xl bg-[#4E0D0D] px-4 text-sm font-semibold text-[#E5C787] disabled:opacity-40">Confirmar</button></div></div></div>}
+      {rejectTarget && <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="menu-reject-title"><form onSubmit={(event) => { event.preventDefault(); if (rejectMenu(rejectTarget.id, rejectReason)) setRejectTarget(null); }} className="w-full max-w-md rounded-2xl bg-[#FDF9F2] p-5 shadow-2xl"><h3 id="menu-reject-title" className="text-lg font-bold text-[#3D0808]">Rechazar solicitud</h3><p className="mt-2 text-sm text-stone-700">{formatDateReadable(rejectTarget.date)} · {rejectTarget.title}</p><label className="mt-4 block text-sm font-semibold">Motivo obligatorio<textarea required minLength={3} value={rejectReason} onChange={event => setRejectReason(event.target.value)} rows={3} className="mt-1 w-full rounded-xl border border-stone-300 bg-white p-3" /></label><div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setRejectTarget(null)} className="min-h-11 rounded-xl border border-stone-300 px-4 text-sm font-semibold">Volver</button><button type="submit" className="min-h-11 rounded-xl bg-red-700 px-4 text-sm font-semibold text-white">Rechazar menú</button></div></form></div>}
     </div>
   );
 }

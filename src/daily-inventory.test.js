@@ -126,15 +126,15 @@ test('cancelación excepcional de entrega requiere observación y revierte la ve
   assert.ok(repeated.orders[0].deliveryCancelledAt);
 });
 
-test('un inventario histórico conserva su versión aunque el menú del día se publique de nuevo', () => {
+test('al publicar la nueva versión del día reconcilia el menú y conserva el saldo de inventario', () => {
   let state = fixture();
   state = adjustDailyInventory(state, TODAY, 'dish-a', 'prepared', 12);
   const edit = saveMenuDraft(state, { title: 'Nueva versión', date: TODAY, items: [{ ...state.catalog[0], price: 11000 }] }, 'menu-today');
   const version = edit.menus.find((menu) => menu.status === 'Borrador');
   state = publishMenu(requestMenuAuthorization(edit, version.id), version.id);
-  assert.equal(state.inventoryDays[TODAY].menuId, 'menu-today');
+  assert.equal(state.inventoryDays[TODAY].menuId, version.id);
   assert.equal(calculateInventory(state, 'dish-a', TODAY).prepared, 12);
-  assert.equal(getInventoryMenuDishes(state, TODAY)[0].price, 10000);
+  assert.equal(getInventoryMenuDishes(state, TODAY)[0].price, 11000);
 });
 
 test('reportes conservan compatibilidad: solo pedidos entregados generan ingresos', () => {

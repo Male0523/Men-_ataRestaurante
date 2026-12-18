@@ -2,21 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   adjustInventory, calculateInventory, changeOrderStatus, createOrder, editOrder,
-  getActiveMenu, getPublicMenuDishes, migrateWorkflow, publishMenu, recordWaste,
+  getActiveMenu, getBogotaISODate, getPublicMenuDishes, migrateWorkflow, publishMenu, recordWaste,
   requestMenuAuthorization, saveMenuDraft, selectCatalog
 } from './workflow.js';
 import { buildReportData } from './reporting.js';
 
+const TODAY = getBogotaISODate();
+const TOMORROW = new Date(Date.parse(`${TODAY}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+
 function fixture() {
   return migrateWorkflow({
     catalog: [{ id: 'dish-1', name: 'Pollo', description: 'Descripción original', price: 12000, active: true, isSpecial: false, prepared: 10, available: 10, reserved: 0, sold: 0, waste: 0, minStock: 2, demoImage: 'pollo.jpg' }],
-    menus: [{ id: 'menu-1', title: 'Menú original', date: '2026-12-18', version: 1, status: 'Publicado', authorized: true, dishIds: ['dish-1'], notes: 'Notas' }],
+    menus: [{ id: 'menu-1', title: 'Menú original', date: TODAY, version: 1, status: 'Publicado', authorized: true, dishIds: ['dish-1'], notes: 'Notas' }],
     orders: []
   });
 }
 
 function order(qty = 2, id = 'ORDER-1') {
-  return { id, date: '2026-12-18', customerName: 'Cliente', phone: '3000000000', address: 'Dirección', notes: '', items: [{ dishId: 'dish-1', name: 'Pollo', price: 12000, qty, notes: '' }] };
+  return { id, date: TODAY, customerName: 'Cliente', phone: '3000000000', address: 'Dirección', notes: '', items: [{ dishId: 'dish-1', name: 'Pollo', price: 12000, qty, notes: '' }] };
 }
 
 function placed(qty = 2, id = 'ORDER-1') {
@@ -107,37 +110,41 @@ test('menú público conserva precio y descripción publicados y refleja inventa
   assert.equal(dish.available, 7);
 });
 
-test('menú no autorizado no se publica', () => {
+test('menú futuro autorizado queda programado y no se publica antes de su fecha', () => {
   const state = fixture();
-  const draft = saveMenuDraft(state, { title: 'Nuevo', date: '2026-12-19', notes: '', items: state.catalog });
+  const draft = saveMenuDraft(state, { title: 'Nuevo', date: TOMORROW, notes: '', items: state.catalog });
   const newId = draft.menus[0].id;
   assert.equal(getActiveMenu(draft).id, 'menu-1');
   assert.throws(() => publishMenu(draft, newId), /solicitud de autorización/);
   const requested = requestMenuAuthorization(draft, newId);
   assert.equal(getActiveMenu(requested).id, 'menu-1');
-  assert.equal(getActiveMenu(publishMenu(requested, newId)).id, newId);
+  const scheduled = publishMenu(requested, newId);
+  assert.equal(getActiveMenu(scheduled).id, 'menu-1');
+  assert.equal(scheduled.menus.find(menu => menu.id === newId).status, 'Aprobado y programado');
 });
 
 test('editar un menú pendiente invalida la solicitud y requiere autorización nuevamente', () => {
   const state = fixture();
-  const draft = saveMenuDraft(state, { title: 'Nuevo', date: '2026-12-19', notes: '', items: state.catalog });
+  const draft = saveMenuDraft(state, { title: 'Nuevo', date: TOMORROW, notes: '', items: state.catalog });
   const id = draft.menus[0].id;
   const requested = requestMenuAuthorization(draft, id);
-  const edited = saveMenuDraft(requested, { title: 'Nuevo corregido', date: '2026-12-19', notes: '', items: state.catalog }, id);
-  assert.equal(edited.menus.find((menu) => menu.id === id).status, 'Borrador');
+  const edited = saveMenuDraft(requested, { title: 'Nuevo corregido', date: TOMORROW, notes: '', items: state.catalog }, id);
+  assert.equal(edited.menus.find((menu) => menu.id === id).status, 'Reemplazado');
+  assert.equal(edited.menus.find((menu) => menu.status === 'Borrador').version, 2);
+  assert.equal(edited.menus.find((menu) => menu.id === id).authorizationRequests[0].status, 'Reemplazada');
   assert.throws(() => publishMenu(edited, id), /solicitud de autorización/);
   assert.equal(getActiveMenu(edited).id, 'menu-1');
 });
 
 test('editar un menú publicado crea otra versión y conserva la anterior', () => {
   const state = fixture();
-  const draft = saveMenuDraft(state, { title: 'Menú revisado', date: '2026-12-20', notes: 'Versión 2', items: [{ ...state.catalog[0], price: 14000 }] }, 'menu-1');
+  const draft = saveMenuDraft(state, { title: 'Menú revisado', date: TODAY, notes: 'Versión 2', items: [{ ...state.catalog[0], price: 14000 }] }, 'menu-1');
   const v2 = draft.menus[0];
   assert.equal(v2.version, 2);
   assert.equal(v2.status, 'Borrador');
   assert.equal(draft.menus.find((menu) => menu.id === 'menu-1').title, 'Menú original');
   const published = publishMenu(requestMenuAuthorization(draft, v2.id), v2.id);
-  assert.equal(published.menus.find((menu) => menu.id === 'menu-1').status, 'Finalizado');
+  assert.equal(published.menus.find((menu) => menu.id === 'menu-1').status, 'Reemplazado');
   assert.equal(published.menus.find((menu) => menu.id === 'menu-1').items[0].price, 12000);
   assert.equal(getActiveMenu(published).version, 2);
 });
