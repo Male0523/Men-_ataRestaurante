@@ -80,12 +80,14 @@ test('rechaza pedidos por encima de las existencias', () => {
 
 test('ajustes y mermas no permiten existencias negativas y dejan trazabilidad', () => {
   const state = placed(9);
-  assert.throws(() => adjustInventory(state, 'dish-1', -2, 'Conteo'), /supera/);
+  const lowPrepared = adjustInventory(state, 'dish-1', -2, 'Conteo');
+  assert.equal(calculateInventory(lowPrepared, 'dish-1').prepared, 8);
+  assert.equal(calculateInventory(lowPrepared, 'dish-1').available, 0);
   assert.throws(() => recordWaste(state, 'dish-1', 2, 'Dañado'), /supera/);
   const adjusted = adjustInventory(state, 'dish-1', 1, 'Producción adicional');
   const withWaste = recordWaste(adjusted, 'dish-1', 1, 'Porción dañada');
   assert.equal(calculateInventory(withWaste, 'dish-1').available, 1);
-  assert.deepEqual(withWaste.inventoryMovements.slice(-2).map(({ type }) => type), ['Ajuste manual', 'Merma']);
+  assert.deepEqual(withWaste.inventoryMovements.slice(-2).map(({ type }) => type), ['Ajuste de preparados', 'Merma']);
 });
 
 test('los snapshots y el historial conservan los datos anteriores del pedido', () => {

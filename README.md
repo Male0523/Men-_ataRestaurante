@@ -33,7 +33,7 @@ Las dependencias están fijadas a versiones exactas y `package-lock.json` debe m
 ## Alcance y limitaciones
 
 - Es un prototipo de demostración: el inicio de sesión usa credenciales visibles en el código (`admin@atacocina.com` / `ata2026`) y no es autenticación segura.
-- Catálogo, menús, pedidos, configuración, historial y estado de sesión usan `localStorage`; los cambios son locales a cada navegador y no se sincronizan.
+- Catálogo, menús, pedidos, inventario por jornada, configuración, historial y estado de sesión usan `localStorage`; los cambios son locales a cada navegador y no se sincronizan.
 - Las fotografías cargadas desde el dispositivo se guardan como datos locales en el navegador. No existe servicio de almacenamiento.
 - Los datos iniciales son demostrativos. WhatsApp y las fotografías de Unsplash dependen de servicios externos.
 - No se añadieron backend, base de datos ni variables de entorno.
@@ -41,9 +41,11 @@ Las dependencias están fijadas a versiones exactas y `package-lock.json` debe m
 - Los reportes separan los pedidos de demostración de los pedidos creados en este navegador. Solo los pedidos `Entregado` cuentan como ingresos; costos, gastos y utilidad aparecen únicamente cuando existen datos completos.
 - Las exportaciones PDF y Excel usan los filtros activos de periodo y origen de datos. El JSON se conserva como alternativa técnica.
 - No existe una fuente contable de costos/gastos en el mockup; por ello no se inventan valores ni utilidad.
-- Inventario, pedidos y menús usan un esquema agregado `ata_workflow_v2` en `localStorage`. Los datos `v1` se migran al primer inicio sin borrar sus claves antiguas; los saldos previos se conservan como apertura, incluso cuando tienen diferencias.
-- Las reservas se derivan de pedidos activos. Una entrega actualiza cantidades vendidas una sola vez; cancelaciones y ajustes quedan en el historial de movimientos. Las correcciones de pedidos entregados exigen un motivo.
+- Inventario, pedidos y menús usan el esquema `ata_workflow_v3` en `localStorage`. Los datos `v1` y `v2` se migran al primer inicio sin borrar sus claves; como el inventario antiguo no tenía fechas, sus saldos agregados se asignan a la jornada publicada de migración y las otras jornadas comienzan en cero.
+- El inventario guarda una instantánea autorizada de menú por fecha. Los ajustes de preparados, reservas manuales, ventas manuales, reservas por pedidos, entregas y mermas quedan separados y trazables; las fechas pasadas se abren en consulta hasta habilitar una corrección explícita.
+- Las reservas automáticas se derivan de pedidos activos. Una entrega suma ventas una sola vez; cancelar una entrega exige motivo y revierte la venta sin borrar el pedido. Los pedidos cancelados no vuelven a reservar.
+- Las ventas manuales actualizan cantidades, no generan ingresos en reportes ni se convierten en pedidos; los ingresos de Fase 2 siguen dependiendo exclusivamente de pedidos con estado `Entregado`.
 - Los menús publicados guardan una instantánea por versión. Editar un publicado crea un borrador de una versión nueva; editar uno pendiente de autorización invalida la solicitud para volver a requerir autorización.
-- Las pruebas cubren 16 reglas de flujo y 7 de reportes/exportaciones (`npm test`: 23 aprobadas).
+- Las pruebas cubren flujo de pedidos, cancelación excepcional, inventario por fecha, migración y reportes/exportaciones (`npm test`).
 - `npm audit` no pudo consultar el registro npm en la última ejecución por un error DNS (`ENOTFOUND registry.npmjs.org`); no se pudo confirmar el estado actual de avisos.
-- El build termina correctamente, aunque Vite advierte que algunos chunks superan 500 kB minificados. La verificación visual se realizó en escritorio para portada y menú público; no se generó una captura de móvil ni se verificó visualmente todo el flujo administrativo.
+- El build termina correctamente, aunque Vite advierte que algunos chunks superan 500 kB minificados. La revisión visual del inventario en dispositivos y del flujo administrativo queda sujeta a verificación manual en navegador.

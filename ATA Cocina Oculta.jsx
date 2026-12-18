@@ -12,7 +12,7 @@ import {
   CartesianGrid, AreaChart, Area, PieChart, Pie, Cell
 } from 'recharts';
 import { buildReportData, exportReportExcel, exportReportPdf, formatPeriodLabel, getPeriodBounds, isDemoOrder } from './src/reporting.js';
-import { adjustInventory, calculateInventory, changeOrderStatus, createOrder, editOrder, getActiveMenu, getPublicMenuDishes, migrateWorkflow, publishMenu, recordWaste, requestMenuAuthorization, saveDish, saveMenuDraft, selectCatalog } from './src/workflow.js';
+import { adjustDailyInventory, calculateInventory, cancelDeliveredOrder, changeOrderStatus, createOrder, editOrder, getActiveMenu, getApprovedMenuForDate, getInventoryMenuDishes, getPublicMenuDishes, migrateWorkflow, publishMenu, requestMenuAuthorization, saveDish, saveMenuDraft, selectCatalog } from './src/workflow.js';
 
 // --- STORAGE KEYS ---
 const STORAGE_KEYS = {
@@ -286,12 +286,13 @@ const loadWorkflow = () => {
     const stored = localStorage.getItem(STORAGE_KEYS.WORKFLOW);
     if (stored) {
       const parsed = JSON.parse(stored);
-      if (parsed?.schemaVersion === 2 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus)) return parsed;
+      if (parsed?.schemaVersion === 3 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus) && parsed.inventoryDays) return parsed;
+      if (parsed?.schemaVersion === 2 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus)) return migrateWorkflow(parsed);
     }
   } catch (error) {
     console.error('No fue posible leer el flujo guardado de inventario y pedidos:', error);
   }
-  return migrateWorkflow({
+      return migrateWorkflow({
     catalog: loadState(STORAGE_KEYS.CATALOG, DEFAULT_CATALOG),
     menus: loadState(STORAGE_KEYS.MENUS, DEFAULT_MENUS),
     orders: loadState(STORAGE_KEYS.ORDERS, DEFAULT_ORDERS)
@@ -370,7 +371,7 @@ export default function App() {
       if (event.key !== STORAGE_KEYS.WORKFLOW || !event.newValue) return;
       try {
         const next = JSON.parse(event.newValue);
-        if (next?.schemaVersion === 2) {
+        if (next?.schemaVersion === 3) {
           workflowRef.current = next;
           setWorkflow(next);
         }
@@ -402,7 +403,7 @@ export default function App() {
       const saved = localStorage.getItem(STORAGE_KEYS.WORKFLOW);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (parsed?.schemaVersion === 2) latest = parsed;
+        if (parsed?.schemaVersion === 3) latest = parsed;
       }
       const next = transition(latest);
       if (next === latest) return true;
@@ -554,9 +555,9 @@ export default function App() {
   const saveMenuRecord = (form, menuId) => commitWorkflow((current) => saveMenuDraft(current, form, menuId), 'Borrador de menú guardado.');
   const requestMenuApproval = (menuId) => commitWorkflow((current) => requestMenuAuthorization(current, menuId), 'Solicitud de autorización registrada.');
   const publishMenuVersion = (menuId) => commitWorkflow((current) => publishMenu(current, menuId), 'Menú autorizado y publicado.');
-  const adjustDishInventory = (dishId, delta, reason) => commitWorkflow((current) => adjustInventory(current, dishId, delta, reason), 'Ajuste de inventario registrado.');
-  const recordDishWaste = (dishId, qty, reason) => commitWorkflow((current) => recordWaste(current, dishId, qty, reason), 'Merma registrada.');
   const saveOrderRecord = (orderId, changes, options) => commitWorkflow((current) => editOrder(current, orderId, changes, options), 'Pedido actualizado con trazabilidad.');
+  const cancelDeliveryRecord = (orderId, reason) => commitWorkflow((current) => cancelDeliveredOrder(current, orderId, reason), 'Cancelación excepcional registrada y entrega revertida.');
+  const saveDailyInventory = (date, dishId, field, value) => commitWorkflow((current) => adjustDailyInventory(current, date, dishId, field, value), 'Inventario del día actualizado.');
 
   // Order status and inventory are committed as one domain transaction.
   const updateOrderStatus = (orderId, newStatus) => {
@@ -790,14 +791,13 @@ export default function App() {
                 catalog={catalog}
                 updateOrderStatus={updateOrderStatus}
                 saveOrder={saveOrderRecord}
+                cancelDelivery={cancelDeliveryRecord}
               />
             )}
             {adminTab === 'inventario' && (
               <AdminInventory
-                catalog={catalog}
-                movements={workflow.inventoryMovements}
-                adjustInventory={adjustDishInventory}
-                recordWaste={recordDishWaste}
+                workflow={workflow}
+                saveDailyInventory={saveDailyInventory}
               />
             )}
             {adminTab === 'reportes' && (
@@ -1976,11 +1976,10 @@ function AdminCatalog({ catalog, saveDish, showToast }) {
   const [editingId, setEditingId] = useState(null);
   const [uploadError, setUploadError] = useState('');
   const [uploading, setUploading] = useState(false);
-  const [stockReason, setStockReason] = useState('');
   const fileInputRef = useRef(null);
 
   const emptyForm = {
-    name: '', description: '', price: 22000, active: true, available: 20, isSpecial: false,
+    name: '', description: '', price: 22000, active: true, isSpecial: false,
     uploadedImage: null, objectPosition: 'center'
   };
   const [form, setForm] = useState(emptyForm);
@@ -2019,25 +2018,24 @@ function AdminCatalog({ catalog, saveDish, showToast }) {
       return;
     }
     if (editingId) {
-      if (!saveDish({ ...form, price: Number(form.price), available: Number(form.available) }, editingId, stockReason)) return;
+      if (!saveDish({ ...form, price: Number(form.price) }, editingId)) return;
     } else {
       const newDish = {
         id: `dish-${Date.now()}`,
         ...form,
         price: Number(form.price),
-        available: Number(form.available),
-        prepared: Number(form.available),
+        available: 0,
+        prepared: 0,
         reserved: 0,
         sold: 0,
         waste: 0,
         minStock: 5,
         demoImage: 'https://images.unsplash.com/photo-1598515214211-89d3c73ae83b?auto=format&fit=crop&w=900&q=80'
       };
-      if (!saveDish(newDish, null, '')) return;
+      if (!saveDish(newDish, null)) return;
     }
     setForm(emptyForm);
     setEditingId(null);
-    setStockReason('');
   };
 
   const startEdit = (dish) => {
@@ -2047,12 +2045,10 @@ function AdminCatalog({ catalog, saveDish, showToast }) {
       description: dish.description,
       price: dish.price,
       active: dish.active,
-      available: dish.available,
       isSpecial: dish.isSpecial,
       uploadedImage: dish.uploadedImage || null,
       objectPosition: dish.objectPosition || 'center'
     });
-    setStockReason('');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -2138,19 +2134,12 @@ function AdminCatalog({ catalog, saveDish, showToast }) {
         </div>
 
         {/* 4. Precio */}
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 gap-3">
           <div>
             <label className="block text-xs font-bold text-[#3D0808] mb-1">4. Precio (COP)</label>
             <input type="number" min="0" value={form.price} onChange={e => setForm({ ...form, price: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm" />
           </div>
-          {/* 6. Porciones */}
-          <div>
-            <label className="block text-xs font-bold text-[#3D0808] mb-1">6. Porciones iniciales / ajuste de disponibles</label>
-            <input type="number" min="0" value={form.available} onChange={e => setForm({ ...form, available: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm" />
-            {editingId && Number(form.available) !== catalog.find(dish => dish.id === editingId)?.available && (
-              <input value={stockReason} onChange={event => setStockReason(event.target.value)} required placeholder="Observación obligatoria del ajuste" className="mt-2 w-full px-3 py-2 rounded-xl border border-amber-300 text-xs" />
-            )}
-          </div>
+          <p className="rounded-xl bg-[#FDF9F2] border border-[#C9A461]/40 p-3 text-xs text-stone-600">Las cantidades se gestionan por fecha en Inventario del Día, después de aprobar el menú correspondiente.</p>
         </div>
 
         {/* 5. Disponibilidad */}
@@ -2202,7 +2191,7 @@ function AdminCatalog({ catalog, saveDish, showToast }) {
               </div>
               <p className="text-xs text-stone-500 mt-0.5 line-clamp-2">{dish.description}</p>
               <p className="text-[11px] text-stone-400 mt-1">
-                {dish.available} disponibles • {dish.active ? 'Activo' : 'Inactivo'}
+                {dish.active ? 'Activo' : 'Inactivo'} • Stock por jornada
               </p>
             </div>
             <button onClick={() => startEdit(dish)} className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs font-semibold hover:bg-stone-50 shrink-0">
@@ -2218,16 +2207,18 @@ function AdminCatalog({ catalog, saveDish, showToast }) {
 // ==========================================
 // ADMIN MODULE 4: GESTIÓN DE PEDIDOS
 // ==========================================
-function AdminOrders({ orders, catalog, updateOrderStatus, saveOrder }) {
+function AdminOrders({ orders, catalog, updateOrderStatus, saveOrder, cancelDelivery }) {
   const [filterStatus, setFilterStatus] = useState('Todos');
   const [editing, setEditing] = useState(null);
+  const [deliveryToCancel, setDeliveryToCancel] = useState(null);
+  const [deliveryReason, setDeliveryReason] = useState('');
   const [addingDishId, setAddingDishId] = useState('');
   const statuses = ['Todos', 'Pendiente de confirmación', 'Confirmado', 'En preparación', 'Entregado', 'Cancelado'];
 
   const filtered = filterStatus === 'Todos' ? orders : orders.filter(o => o.status === filterStatus);
 
   const startEdit = (order) => {
-    setEditing({ ...structuredClone(order), correction: order.status === 'Entregado', correctionReason: '' });
+    setEditing(structuredClone(order));
     setAddingDishId(catalog.find((dish) => dish.active && dish.available > 0)?.id || '');
   };
 
@@ -2249,8 +2240,18 @@ function AdminOrders({ orders, catalog, updateOrderStatus, saveOrder }) {
 
   const submitEdit = (event) => {
     event.preventDefault();
-    const saved = saveOrder(editing.id, editing, { correction: editing.correction, reason: editing.correctionReason });
+    const saved = saveOrder(editing.id, editing);
     if (saved) setEditing(null);
+  };
+
+  const submitDeliveryCancellation = (event) => {
+    event.preventDefault();
+    if (!deliveryReason.trim()) return;
+    const saved = cancelDelivery(deliveryToCancel.id, deliveryReason.trim());
+    if (saved) {
+      setDeliveryToCancel(null);
+      setDeliveryReason('');
+    }
   };
 
   return (
@@ -2296,27 +2297,24 @@ function AdminOrders({ orders, catalog, updateOrderStatus, saveOrder }) {
             </div>
 
             <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center gap-2">
-              <span className="text-xs text-stone-500 mr-1">Cambiar estado:</span>
-              {(
-                order.status === 'Pendiente de confirmación' ? ['Confirmado', 'Cancelado'] :
-                order.status === 'Confirmado' ? ['En preparación', 'Entregado', 'Cancelado'] :
-                order.status === 'En preparación' ? ['Entregado', 'Cancelado'] : []
-              ).map(st => (
-                <button
-                  key={st}
-                  disabled={order.status === st}
-                  onClick={() => updateOrderStatus(order.id, st)}
-                  className="px-3 py-1 rounded-lg border border-stone-300 text-xs font-semibold hover:bg-[#4E0D0D] hover:text-[#E5C787] disabled:opacity-40 transition"
-                >
-                  {st}
-                </button>
-              ))}
-              {order.status !== 'Cancelado' && (
-                <button onClick={() => startEdit(order)} className="px-3 py-1 rounded-lg border border-[#C9A461] text-xs font-semibold text-[#4E0D0D] hover:bg-[#FDF9F2]">
-                  {order.status === 'Entregado' ? 'Corregir con trazabilidad' : 'Editar pedido'}
-                </button>
-              )}
+              {order.status === 'Entregado' ? (
+                <button onClick={() => { setDeliveryToCancel(order); setDeliveryReason(''); }} className="min-h-10 px-4 py-2 rounded-lg border border-red-300 bg-red-50 text-xs font-bold text-red-800 hover:bg-red-100">Cancelar entrega</button>
+              ) : order.status !== 'Cancelado' ? (
+                <>
+                  <span className="text-xs text-stone-500 mr-1">Cambiar estado:</span>
+                  {(
+                    order.status === 'Pendiente de confirmación' ? ['Confirmado', 'Cancelado'] :
+                    order.status === 'Confirmado' ? ['En preparación', 'Entregado', 'Cancelado'] :
+                    order.status === 'En preparación' ? ['Entregado', 'Cancelado'] : []
+                  ).map(st => (
+                    <button key={st} onClick={() => updateOrderStatus(order.id, st)} className="min-h-10 px-3 py-2 rounded-lg border border-stone-300 text-xs font-semibold hover:bg-[#4E0D0D] hover:text-[#E5C787] transition">{st}</button>
+                  ))}
+                  <button onClick={() => startEdit(order)} className="min-h-10 px-3 py-2 rounded-lg border border-[#C9A461] text-xs font-semibold text-[#4E0D0D] hover:bg-[#FDF9F2]">Corregir trazabilidad</button>
+                </>
+              ) : <span className="text-xs text-stone-500">Pedido cancelado · historial conservado</span>}
             </div>
+            {order.deliveryCancellationReason && <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900"><strong>Entrega cancelada:</strong> {order.deliveryCancellationReason} · {new Date(order.deliveryCancelledAt).toLocaleString('es-CO')}</p>}
+            {((order.statusHistory || []).length > 0 || (order.history || []).length > 0) && <details className="border-t border-stone-100 pt-2 text-xs text-stone-600"><summary className="cursor-pointer font-semibold text-[#4E0D0D]">Ver historial del pedido</summary><ul className="mt-2 space-y-1">{[...(order.statusHistory || []).map(item => ({ ...item, description: `${item.from} → ${item.to}${item.reason ? ` · ${item.reason}` : ''}` })), ...(order.history || []).map(item => ({ ...item, description: `${item.type === 'Edición' ? 'Corrección de trazabilidad' : item.type}${item.reason ? ` · ${item.reason}` : ''}` }))].sort((a, b) => new Date(a.at) - new Date(b.at)).map((item, index) => <li key={`${item.at}-${index}`}>{new Date(item.at).toLocaleString('es-CO')} · {item.description}</li>)}</ul></details>}
           </div>
         ))}
       </div>
@@ -2325,7 +2323,7 @@ function AdminOrders({ orders, catalog, updateOrderStatus, saveOrder }) {
         <form onSubmit={submitEdit} className="fixed inset-0 z-50 bg-black/50 p-3 sm:p-6 flex items-center justify-center">
           <div className="w-full max-w-3xl max-h-[92vh] overflow-y-auto bg-[#FDF9F2] rounded-2xl p-4 sm:p-6 space-y-4 shadow-2xl">
             <div className="flex items-start justify-between gap-3">
-              <div><h3 className="text-lg font-bold text-[#3D0808]">{editing.correction ? 'Corregir pedido entregado' : `Editar pedido ${editing.id}`}</h3><p className="text-xs text-stone-600 mt-1">El total se recalcula y cada cambio conserva el snapshot anterior.</p></div>
+              <div><h3 className="text-lg font-bold text-[#3D0808]">Corregir trazabilidad · {editing.id}</h3><p className="text-xs text-stone-600 mt-1">El total se recalcula y cada cambio conserva el snapshot anterior.</p></div>
               <button type="button" onClick={() => setEditing(null)} className="p-2 rounded-lg hover:bg-stone-200" aria-label="Cerrar edición"><X className="w-5 h-5" /></button>
             </div>
             <div className="grid sm:grid-cols-2 gap-3">
@@ -2347,8 +2345,17 @@ function AdminOrders({ orders, catalog, updateOrderStatus, saveOrder }) {
               <select value={addingDishId} onChange={event => setAddingDishId(event.target.value)} className="flex-1 rounded-lg border border-stone-300 px-3 py-2 text-sm">{catalog.filter(dish => dish.active).map(dish => <option key={dish.id} value={dish.id}>{dish.name} · {dish.available} disponibles</option>)}</select>
               <button type="button" onClick={addDish} className="px-4 py-2 rounded-lg border border-stone-300 text-sm font-semibold">Añadir producto</button>
             </div>
-            {editing.correction && <label className="block text-xs font-semibold text-amber-900">Motivo obligatorio de corrección<textarea required value={editing.correctionReason} onChange={event => setEditing({ ...editing, correctionReason: event.target.value })} rows={2} className="mt-1 w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm" /></label>}
+            <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">La corrección se guardará en la trazabilidad del pedido.</p>
             <div className="flex items-center justify-between border-t border-stone-200 pt-3"><span className="text-base font-bold text-[#3D0808]">Total: {formatCOP(editing.items.reduce((sum, item) => sum + Number(item.price) * Number(item.qty), 0))}</span><div className="flex gap-2"><button type="button" onClick={() => setEditing(null)} className="px-4 py-2 rounded-lg border border-stone-300 text-sm">Cancelar</button><button type="submit" className="px-4 py-2 rounded-lg bg-[#4E0D0D] text-[#E5C787] text-sm font-bold">Guardar cambios</button></div></div>
+          </div>
+        </form>
+      )}
+      {deliveryToCancel && (
+        <form onSubmit={submitDeliveryCancellation} className="fixed inset-0 z-50 bg-black/50 p-3 sm:p-6 flex items-center justify-center">
+          <div className="w-full max-w-lg bg-[#FDF9F2] rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-[#C9A461]/50">
+            <div><h3 className="text-lg font-bold text-[#3D0808]">Cancelar entrega registrada</h3><p className="text-sm text-stone-600 mt-1">Pedido {deliveryToCancel.id}. Esta acción revierte una vez la venta y conserva el historial.</p></div>
+            <label className="block text-sm font-semibold text-[#3D0808]">Observación obligatoria<textarea required autoFocus value={deliveryReason} onChange={event => setDeliveryReason(event.target.value)} rows={3} className="mt-1 w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm" placeholder="Explica por qué no se completó la entrega" /></label>
+            <div className="flex justify-end gap-2"><button type="button" onClick={() => setDeliveryToCancel(null)} className="min-h-10 px-4 py-2 rounded-lg border border-stone-300 text-sm">Volver</button><button type="submit" className="min-h-10 px-4 py-2 rounded-lg bg-red-800 text-white text-sm font-bold">Confirmar cancelación</button></div>
           </div>
         </form>
       )}
@@ -2359,76 +2366,74 @@ function AdminOrders({ orders, catalog, updateOrderStatus, saveOrder }) {
 // ==========================================
 // ADMIN MODULE 5: INVENTARIO POR PORCIONES
 // ==========================================
-function AdminInventory({ catalog, movements, adjustInventory, recordWaste }) {
-  const [dishId, setDishId] = useState(catalog[0]?.id || '');
-  const [type, setType] = useState('Ajuste manual');
-  const [direction, setDirection] = useState('entrada');
-  const [quantity, setQuantity] = useState('1');
-  const [reason, setReason] = useState('');
-  const [error, setError] = useState('');
-
-  const submitMovement = (event) => {
-    event.preventDefault();
-    setError('');
-    const qty = Number(quantity);
-    const saved = type === 'Merma'
-      ? recordWaste(dishId, qty, reason)
-      : adjustInventory(dishId, direction === 'entrada' ? qty : -qty, reason);
-    if (saved) {
-      setReason('');
-      setQuantity('1');
-    }
+function DailyQuantityControl({ value, onCommit, label, disabled = false, disableDecrease = false }) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => setDraft(String(value)), [value]);
+  const commit = () => {
+    if (!/^\d+$/.test(draft)) { setDraft(String(value)); return; }
+    onCommit(Number(draft));
   };
-
-  const latestMovements = [...movements].reverse().slice(0, 25);
+  const step = (delta) => {
+    const current = /^\d+$/.test(draft) ? Number(draft) : value;
+    const next = Math.max(0, current + delta);
+    setDraft(String(next));
+    onCommit(next);
+  };
   return (
-    <div className="space-y-5">
-      <div className="bg-white rounded-2xl border border-stone-200 overflow-x-auto">
-        <table className="w-full min-w-[720px] text-sm text-left">
-          <thead className="bg-[#FDF9F2] border-b border-stone-200 text-xs uppercase text-stone-600">
-            <tr><th className="p-4">Plato</th><th className="p-4 text-center">Preparadas</th><th className="p-4 text-center">Disponibles</th><th className="p-4 text-center">Reservadas</th><th className="p-4 text-center">Vendidas</th><th className="p-4 text-center">Merma</th><th className="p-4 text-center">Estado</th></tr>
-          </thead>
-          <tbody className="divide-y divide-stone-100">
-            {catalog.map(dish => {
-              const low = dish.available <= dish.minStock;
-              return (
-                <tr key={dish.id} className="hover:bg-stone-50">
-                  <td className="p-4 font-semibold text-[#3D0808] flex items-center gap-2.5"><img src={getDishImage(dish)} alt={dish.name} className="w-9 h-9 rounded-lg object-cover shrink-0" /><span>{dish.name}</span></td>
-                  <td className="p-4 text-center">{dish.prepared}</td>
-                  <td className={`p-4 text-center font-bold ${low ? 'text-red-600' : 'text-emerald-700'}`}>{dish.available}</td>
-                  <td className="p-4 text-center text-blue-700 font-semibold">{dish.reserved}</td>
-                  <td className="p-4 text-center font-semibold">{dish.sold}</td>
-                  <td className="p-4 text-center">{dish.waste}</td>
-                  <td className="p-4 text-center">{dish.discrepancy > 0 ? <span className="text-xs font-bold text-amber-700">Revisión requerida</span> : low ? <span className="text-xs font-bold text-red-700">Stock bajo</span> : <span className="text-xs font-semibold text-emerald-700">OK</span>}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+    <div className="flex items-center justify-center gap-1.5">
+      <button type="button" disabled={disabled || disableDecrease} onClick={() => step(-1)} aria-label={`Disminuir ${label}`} className="min-w-10 min-h-10 rounded-lg border border-stone-300 bg-white text-lg font-bold text-[#4E0D0D] disabled:opacity-40">−</button>
+      <input type="number" min="0" step="1" inputMode="numeric" aria-label={label} value={draft} disabled={disabled} onChange={event => setDraft(event.target.value)} onBlur={commit} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commit(); } }} className="w-16 min-h-10 rounded-lg border border-stone-300 bg-white px-1 text-center font-bold text-sm disabled:bg-stone-100" />
+      <button type="button" disabled={disabled} onClick={() => step(1)} aria-label={`Aumentar ${label}`} className="min-w-10 min-h-10 rounded-lg border border-stone-300 bg-white text-lg font-bold text-[#4E0D0D] disabled:opacity-40">+</button>
+    </div>
+  );
+}
 
-      <form onSubmit={submitMovement} className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 space-y-3">
-        <div><h3 className="font-bold text-[#3D0808]">Registrar movimiento</h3><p className="text-xs text-stone-500 mt-1">Cada ajuste y merma requiere una observación y queda en el historial.</p></div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-          <label className="text-xs font-semibold text-stone-700">Plato<select value={dishId} onChange={event => setDishId(event.target.value)} className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm">{catalog.map(dish => <option key={dish.id} value={dish.id}>{dish.name}</option>)}</select></label>
-          <label className="text-xs font-semibold text-stone-700">Tipo<select value={type} onChange={event => setType(event.target.value)} className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"><option>Ajuste manual</option><option>Merma</option></select></label>
-          {type === 'Ajuste manual' && <label className="text-xs font-semibold text-stone-700">Movimiento<select value={direction} onChange={event => setDirection(event.target.value)} className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"><option value="entrada">Aumentar preparadas</option><option value="salida">Disminuir preparadas</option></select></label>}
-          <label className="text-xs font-semibold text-stone-700">Porciones<input type="number" min="1" step="1" required value={quantity} onChange={event => setQuantity(event.target.value)} className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm" /></label>
-        </div>
-        <div className="flex flex-col sm:flex-row gap-3">
-          <input required value={reason} onChange={event => setReason(event.target.value)} placeholder="Observación obligatoria" className="flex-1 rounded-xl border border-stone-300 px-3 py-2 text-sm" />
-          <button type="submit" className="px-4 py-2 rounded-xl bg-[#4E0D0D] text-[#E5C787] text-xs font-bold">Guardar movimiento</button>
-        </div>
-        {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-      </form>
-
-      <section className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 space-y-3">
-        <div><h3 className="font-bold text-[#3D0808]">Historial de movimientos</h3><p className="text-xs text-stone-500">Últimos {latestMovements.length} movimientos registrados</p></div>
-        {latestMovements.length === 0 ? <p className="text-sm text-stone-500">Todavía no hay movimientos.</p> : <div className="divide-y divide-stone-100">{latestMovements.map(movement => {
-          const dish = catalog.find(item => item.id === movement.dishId);
-          return <div key={movement.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs"><div><strong className="text-[#3D0808]">{movement.type}</strong> · {dish?.name || 'Plato eliminado'} · {movement.quantity} porciones{movement.referenceId && ` · ${movement.referenceId}`}</div><div className="text-stone-500">{new Date(movement.at).toLocaleString('es-CO')} · {movement.reason}</div></div>;
-        })}</div>}
-      </section>
+function AdminInventory({ workflow, saveDailyInventory }) {
+  const [date, setDate] = useState(todayISO());
+  const [historicalEditEnabled, setHistoricalEditEnabled] = useState(false);
+  const isHistorical = date < todayISO();
+  const controlsDisabled = isHistorical && !historicalEditEnabled;
+  const menu = getApprovedMenuForDate(workflow, date);
+  const dishes = getInventoryMenuDishes(workflow, date);
+  const balances = dishes.map((dish) => ({ dish, balance: calculateInventory(workflow, dish.id, date) })).filter((row) => row.balance);
+  const totals = balances.reduce((sum, { balance }) => ({
+    prepared: sum.prepared + balance.prepared,
+    available: sum.available + balance.available,
+    reserved: sum.reserved + balance.reserved,
+    sold: sum.sold + balance.sold
+  }), { prepared: 0, available: 0, reserved: 0, sold: 0 });
+  const save = (dish, field, value) => saveDailyInventory(date, dish.id, field, value);
+  const statusFor = (balance, dish) => balance.available === 0 ? 'Agotado' : balance.available <= Number(dish.minStock || 0) ? 'Stock bajo' : 'Disponible';
+  const statusStyle = { 'Disponible': 'bg-emerald-50 text-emerald-800', 'Stock bajo': 'bg-amber-50 text-amber-800', 'Agotado': 'bg-red-50 text-red-800' };
+  const rowControls = (dish, balance) => ({
+    prepared: <DailyQuantityControl disabled={controlsDisabled} label={`Preparadas ${dish.name}`} value={balance.prepared} onCommit={value => save(dish, 'prepared', value)} />,
+    reserved: <DailyQuantityControl disabled={controlsDisabled} disableDecrease={balance.manualReserved === 0} label={`Reservadas ${dish.name}`} value={balance.reserved} onCommit={value => save(dish, 'reserved', Math.max(0, value - balance.orderReserved))} />,
+    sold: <DailyQuantityControl disabled={controlsDisabled} disableDecrease={balance.manualSold === 0} label={`Vendidas ${dish.name}`} value={balance.sold} onCommit={value => save(dish, 'sold', Math.max(0, value - balance.orderSold))} />
+  });
+  const badge = (dish, balance) => <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${statusStyle[statusFor(balance, dish)]}`}>{statusFor(balance, dish)}</span>;
+  return (
+    <div className="space-y-4 sm:space-y-5">
+      <header className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+        <div><h2 className="font-bold text-xl sm:text-2xl text-[#3D0808]">Inventario del Día</h2><p className="text-sm text-stone-600 mt-1">Control de cantidades del menú aprobado</p></div>
+        <label className="text-xs font-bold text-[#3D0808]">Fecha de jornada<input type="date" value={date} onChange={event => { setDate(event.target.value); setHistoricalEditEnabled(false); }} className="mt-1 block min-h-11 w-full sm:w-auto rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm" /></label>
+      </header>
+      {menu ? <>
+        <div className="rounded-xl border border-[#C9A461]/40 bg-[#FDF9F2] px-4 py-3 text-sm text-[#4E0D0D]"><strong>{menu.title}</strong> · Versión {menu.version || 1} · {formatDateReadable(date)}</div>
+        {isHistorical && <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3"><p className="text-xs text-amber-900">Fecha histórica en modo consulta. {historicalEditEnabled ? 'La corrección está habilitada.' : 'Los controles están bloqueados para evitar cambios accidentales.'}</p><button type="button" onClick={() => setHistoricalEditEnabled(value => !value)} className="min-h-10 rounded-lg border border-amber-300 bg-white px-3 py-2 text-xs font-bold text-amber-900">{historicalEditEnabled ? 'Bloquear edición' : 'Habilitar corrección histórica'}</button></div>}
+        <section aria-label="Resumen de cantidades del día" className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+          {[['Preparadas', totals.prepared], ['Disponibles', totals.available], ['Reservadas', totals.reserved], ['Vendidas', totals.sold]].map(([label, value]) => <div key={label} className="rounded-xl border border-stone-200 bg-white px-3 py-3 sm:px-4"><p className="text-[11px] sm:text-xs font-semibold text-stone-500">{label}</p><p className="mt-1 text-xl sm:text-2xl font-bold text-[#3D0808]">{value}</p></div>)}
+        </section>
+        {balances.length ? <>
+          <div className="hidden lg:block overflow-x-auto rounded-2xl border border-stone-200 bg-white">
+            <table className="w-full min-w-[850px] text-sm text-left">
+              <thead className="bg-[#FDF9F2] border-b border-stone-200 text-xs uppercase text-stone-600"><tr><th className="px-4 py-3">Plato</th><th className="px-3 py-3 text-center">Preparadas</th><th className="px-3 py-3 text-center">Disponibles</th><th className="px-3 py-3 text-center">Reservadas</th><th className="px-3 py-3 text-center">Vendidas</th><th className="px-3 py-3 text-center">Estado</th></tr></thead>
+              <tbody className="divide-y divide-stone-100">{balances.map(({ dish, balance }) => { const controls = rowControls(dish, balance); return <tr key={dish.id} className="hover:bg-stone-50"><td className="px-4 py-3"><div className="flex items-center gap-3"><img src={dish.image || getDishImage(dish)} alt={dish.name} className="h-11 w-11 rounded-lg object-cover" style={{ objectPosition: dish.objectPosition || 'center' }} /><span className="font-semibold text-[#3D0808]">{dish.name}</span></div></td><td className="px-2 py-3">{controls.prepared}</td><td className="px-3 py-3 text-center text-lg font-bold text-[#3D0808]">{balance.available}</td><td className="px-2 py-3"><div>{controls.reserved}<p className="mt-1 text-center text-[10px] text-stone-500">Pedidos {balance.orderReserved} · Manuales {balance.manualReserved}</p></div></td><td className="px-2 py-3"><div>{controls.sold}<p className="mt-1 text-center text-[10px] text-stone-500">Pedidos {balance.orderSold} · Manuales {balance.manualSold}</p></div></td><td className="px-3 py-3 text-center">{badge(dish, balance)}</td></tr>; })}</tbody>
+            </table>
+          </div>
+          <div className="lg:hidden space-y-3">{balances.map(({ dish, balance }) => { const controls = rowControls(dish, balance); return <article key={dish.id} className="rounded-2xl border border-stone-200 bg-white p-3.5 space-y-3"><div className="flex items-center gap-3"><img src={dish.image || getDishImage(dish)} alt={dish.name} className="h-14 w-14 rounded-xl object-cover" style={{ objectPosition: dish.objectPosition || 'center' }} /><div className="min-w-0 flex-1"><h3 className="truncate font-bold text-[#3D0808]">{dish.name}</h3><div className="mt-1">{badge(dish, balance)}</div></div><div className="text-right"><p className="text-[10px] uppercase text-stone-500">Disponibles</p><p className="text-xl font-bold text-[#3D0808]">{balance.available}</p></div></div><div className="grid grid-cols-1 gap-2 border-t border-stone-100 pt-3"><div className="flex items-center justify-between"><span className="text-sm font-semibold">Preparadas</span>{controls.prepared}</div><div><div className="flex items-center justify-between"><span className="text-sm font-semibold">Reservadas</span>{controls.reserved}</div><p className="text-right text-[10px] text-stone-500">Pedidos {balance.orderReserved} · Manuales {balance.manualReserved}</p></div><div><div className="flex items-center justify-between"><span className="text-sm font-semibold">Vendidas</span>{controls.sold}</div><p className="text-right text-[10px] text-stone-500">Pedidos {balance.orderSold} · Manuales {balance.manualSold}</p></div></div></article>; })}</div>
+        </> : <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-6 text-center text-sm text-stone-600">El menú aprobado para esta jornada no contiene platos disponibles.</div>}
+        <p className="text-xs text-stone-500">Las cantidades reservadas y vendidas incluyen pedidos registrados por separado de los ajustes manuales.</p>
+      </> : <div className="rounded-2xl border border-dashed border-[#C9A461] bg-[#FDF9F2] p-6 text-center"><h3 className="font-bold text-[#3D0808]">No hay menú aprobado para esta fecha</h3><p className="mt-1 text-sm text-stone-600">Solo se muestran y modifican cantidades de platos incluidos en una versión autorizada para la jornada.</p></div>}
     </div>
   );
 }
