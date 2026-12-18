@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+/* Keep Tailwind scanning the untouched original JSX at the repository root. */
+@source "../ATA Cocina Oculta.jsx";
+
+html {
+  min-width: 320px;
+  background: #F7EFE2;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}

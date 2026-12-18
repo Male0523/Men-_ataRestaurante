@@ -5,12 +5,13 @@ import {
   Calendar, BookOpen, ClipboardList, Package, BarChart3, Download,
   Settings, Upload, Image as ImageIcon, CheckCircle2, Sparkles, Share2,
   ChevronRight, ChevronLeft, Menu as MenuIcon, ArrowRight, RefreshCw,
-  FileText, ShieldCheck, AlertTriangle, MessageCircle, Heart, Award, Leaf
+  FileText, FileSpreadsheet, ShieldCheck, AlertTriangle, MessageCircle, Heart, Award, Leaf
 } from 'lucide-react';
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip,
   CartesianGrid, AreaChart, Area, PieChart, Pie, Cell
 } from 'recharts';
+import { buildReportData, exportReportExcel, exportReportPdf, formatPeriodLabel, getPeriodBounds, isDemoOrder } from './src/reporting.js';
 
 // --- STORAGE KEYS ---
 const STORAGE_KEYS = {
@@ -194,6 +195,7 @@ const DEFAULT_ORDERS = [
     address: 'Calle 12 # 8-45, Apto 302',
     notes: 'Sin cebolla en la ensalada por favor.',
     status: 'Entregado',
+    isDemo: true,
     items: [
       { dishId: 'dish-1', name: 'Pollo Mediterráneo', price: 22000, qty: 2, notes: '' },
       { dishId: 'dish-6', name: 'Jugo Natural del Día', price: 6000, qty: 2, notes: 'Mora en agua' }
@@ -209,6 +211,7 @@ const DEFAULT_ORDERS = [
     address: 'Carrera 15 # 22-10, Oficina 4B',
     notes: 'Llamar al llegar a recepción.',
     status: 'Entregado',
+    isDemo: true,
     items: [
       { dishId: 'dish-2', name: 'Carne en Salsa Criolla', price: 24000, qty: 1, notes: '' },
       { dishId: 'dish-5', name: 'Bandeja Casera Especial', price: 26000, qty: 1, notes: '' }
@@ -224,6 +227,7 @@ const DEFAULT_ORDERS = [
     address: 'Av. Los Cortijos # 4-19',
     notes: 'Cubiertos incluidos por favor.',
     status: 'En preparación',
+    isDemo: true,
     items: [
       { dishId: 'dish-3', name: 'Risotto de Pollo', price: 23000, qty: 2, notes: '' }
     ],
@@ -238,6 +242,7 @@ const DEFAULT_ORDERS = [
     address: 'Barrio Obrero, Calle 9 # 14-20',
     notes: 'Pago en efectivo con billete de $50.000',
     status: 'Pendiente de confirmación',
+    isDemo: true,
     items: [
       { dishId: 'dish-4', name: 'Pechuga en Salsa de Champiñones', price: 25000, qty: 1, notes: '' },
       { dishId: 'dish-6', name: 'Jugo Natural del Día', price: 6000, qty: 1, notes: 'Maracuyá' }
@@ -423,6 +428,7 @@ export default function App() {
       address: customerForm.address.trim(),
       notes: customerForm.notes.trim(),
       status: 'Pendiente de confirmación',
+      isDemo: false,
       items: cart.map(i => ({ dishId: i.dishId, name: i.name, price: i.price, qty: i.qty, notes: i.notes })),
       total: cartTotal
     };
@@ -724,7 +730,7 @@ export default function App() {
             {adminTab === 'reportes' && (
               <AdminReports
                 orders={orders}
-                catalog={catalog}
+                settings={settings}
                 showToast={showToast}
               />
             )}
@@ -2250,55 +2256,235 @@ function AdminInventory({ catalog, setCatalog, showToast }) {
 // ==========================================
 // ADMIN MODULE 6: REPORTES Y ANALÍTICA
 // ==========================================
-function AdminReports({ orders, catalog, showToast }) {
+function AdminReports({ orders, settings, showToast }) {
+  const initialRange = getPeriodBounds('mes');
   const [period, setPeriod] = useState('semana');
-  const delivered = orders.filter(o => o.status === 'Entregado');
-  const revenue = delivered.reduce((s, o) => s + o.total, 0);
-  const ticketPromedio = delivered.length ? Math.round(revenue / delivered.length) : 0;
-  const totalSold = catalog.reduce((s, d) => s + d.sold, 0);
-  const best = [...catalog].sort((a, b) => b.sold - a.sold)[0];
+  const [customStart, setCustomStart] = useState(initialRange.start);
+  const [customEnd, setCustomEnd] = useState(initialRange.end);
+  const [source, setSource] = useState('registrados');
+  const [exporting, setExporting] = useState('');
 
-  const exportJSON = () => {
-    const blob = new Blob([JSON.stringify({ period, revenue, deliveredCount: delivered.length, totalSold, bestDish: best?.name }, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `reporte-ata-${todayISO()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast('Reporte JSON descargado.');
+  const bounds = useMemo(() => getPeriodBounds(period, customStart, customEnd), [period, customStart, customEnd]);
+  const report = useMemo(() => buildReportData(orders, { ...bounds, source }), [orders, bounds, source]);
+  const demoCount = orders.filter(isDemoOrder).length;
+  const periodButtons = [
+    { id: 'dia', label: 'Día' },
+    { id: 'semana', label: 'Semana' },
+    { id: 'mes', label: 'Mes' },
+    { id: 'personalizado', label: 'Rango personalizado' }
+  ];
+
+  const handleExport = async (format) => {
+    if (!report.validRange) {
+      showToast('Revisa que la fecha inicial no sea posterior a la fecha final.', 'error');
+      return;
+    }
+    setExporting(format);
+    try {
+      if (format === 'pdf') exportReportPdf(report, settings);
+      if (format === 'excel') await exportReportExcel(report, settings);
+      if (format === 'json') {
+        const payload = {
+          generatedAt: new Date().toISOString(),
+          businessName: settings.businessName,
+          period: { start: report.start, end: report.end },
+          dataSource: report.sourceLabel,
+          deliveredCount: report.deliveredCount,
+          revenueCOP: report.revenue,
+          averageTicketCOP: report.averageTicket,
+          portionsSold: report.portionsSold,
+          products: report.products,
+          salesByDate: report.dailySales,
+          costsCOP: report.costs,
+          expensesCOP: report.expenses,
+          profitCOP: report.profit
+        };
+        const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `reporte-ata-${report.start}-${report.end}.json`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      showToast(`${format === 'pdf' ? 'PDF' : format === 'excel' ? 'Excel' : 'JSON'} descargado correctamente.`);
+    } catch (error) {
+      console.error('No fue posible exportar el reporte:', error);
+      showToast(`No fue posible generar el archivo ${format.toUpperCase()}. Intenta de nuevo.`, 'error');
+    } finally {
+      setExporting('');
+    }
   };
+
+  const selectedPeriodLabel = report.validRange ? formatPeriodLabel(report) : 'Rango inválido';
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex gap-2">
-          {['día', 'semana', 'mes'].map(p => (
+      <div className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap gap-2" role="group" aria-label="Filtrar reportes por periodo">
+          {periodButtons.map(({ id, label }) => (
             <button
-              key={p}
-              onClick={() => setPeriod(p)}
-              className={`px-4 py-1.5 rounded-full text-xs font-semibold capitalize border ${
-                period === p ? 'bg-[#4E0D0D] text-[#E5C787] border-[#4E0D0D]' : 'bg-white border-stone-300'
+              key={id}
+              type="button"
+              aria-pressed={period === id}
+              onClick={() => setPeriod(id)}
+              className={`px-3.5 py-2 rounded-full text-xs font-semibold border transition ${
+                period === id ? 'bg-[#4E0D0D] text-[#E5C787] border-[#4E0D0D]' : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
               }`}
             >
-              Por {p}
+              {label}
             </button>
           ))}
         </div>
-        <button onClick={exportJSON} className="px-4 py-2 rounded-xl bg-[#4E0D0D] text-[#E5C787] text-xs font-semibold flex items-center gap-1.5">
-          <Download className="w-4 h-4" /> Exportar JSON
-        </button>
+
+        {period === 'personalizado' && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-xl">
+            <label className="text-xs font-semibold text-stone-700">
+              Desde
+              <input type="date" value={customStart} onChange={e => setCustomStart(e.target.value)} className="block mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm font-normal" />
+            </label>
+            <label className="text-xs font-semibold text-stone-700">
+              Hasta
+              <input type="date" value={customEnd} onChange={e => setCustomEnd(e.target.value)} className="block mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm font-normal" />
+            </label>
+          </div>
+        )}
+
+        <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3 pt-3 border-t border-stone-100">
+          <div>
+            <p className="text-sm font-bold text-[#3D0808]">{selectedPeriodLabel}</p>
+            <p className="text-xs text-stone-500 mt-0.5">El reporte y las descargas usan el mismo periodo y origen de datos.</p>
+          </div>
+          <div className="flex flex-wrap gap-2" role="group" aria-label="Tipo de datos del reporte">
+            <button
+              type="button"
+              aria-pressed={source === 'registrados'}
+              onClick={() => setSource('registrados')}
+              className={`px-3 py-2 rounded-xl border text-xs font-semibold ${source === 'registrados' ? 'border-[#4E0D0D] bg-[#4E0D0D]/5 text-[#4E0D0D]' : 'border-stone-300 text-stone-600'}`}
+            >
+              Pedidos registrados
+            </button>
+            <button
+              type="button"
+              aria-pressed={source === 'demo'}
+              onClick={() => setSource('demo')}
+              className={`px-3 py-2 rounded-xl border text-xs font-semibold ${source === 'demo' ? 'border-amber-600 bg-amber-50 text-amber-900' : 'border-stone-300 text-stone-600'}`}
+            >
+              Demostración ({demoCount})
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2">
+          <button disabled={!report.validRange || Boolean(exporting)} onClick={() => handleExport('pdf')} className="px-4 py-2.5 rounded-xl bg-[#4E0D0D] hover:bg-[#3D0808] disabled:opacity-50 text-[#E5C787] text-xs font-bold flex items-center justify-center gap-2">
+            <FileText className="w-4 h-4" /> {exporting === 'pdf' ? 'Generando PDF…' : 'Descargar PDF'}
+          </button>
+          <button disabled={!report.validRange || Boolean(exporting)} onClick={() => handleExport('excel')} className="px-4 py-2.5 rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2">
+            <FileSpreadsheet className="w-4 h-4" /> {exporting === 'excel' ? 'Generando Excel…' : 'Descargar Excel (.xlsx)'}
+          </button>
+          <button disabled={!report.validRange || Boolean(exporting)} onClick={() => handleExport('json')} className="px-4 py-2.5 rounded-xl border border-stone-300 bg-white hover:bg-stone-50 disabled:opacity-50 text-stone-700 text-xs font-semibold flex items-center justify-center gap-2">
+            <Download className="w-4 h-4" /> {exporting === 'json' ? 'Generando JSON…' : 'JSON técnico'}
+          </button>
+        </div>
       </div>
 
-      <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-900">
-        <strong>Nota contable:</strong> Este panel muestra <strong>Ingresos</strong> brutos provenientes de pedidos marcados como <em>Entregado</em>. No se muestra <em>Utilidad</em> porque aún no se han registrado costos de insumos y gastos operativos.
+      {!report.validRange && (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-3.5 text-sm text-red-800" role="alert">
+          La fecha inicial debe ser igual o anterior a la fecha final.
+        </div>
+      )}
+
+      <div className={`${source === 'demo' ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-[#FDF9F2] border-[#C9A461]/40 text-[#3D0808]'} border rounded-xl p-3.5 text-xs`}>
+        {source === 'demo' ? (
+          <><strong>Datos de demostración:</strong> los resultados siguientes se calculan solo con pedidos de ejemplo. No se combinan con pedidos registrados.</>
+        ) : (
+          <><strong>Pedidos registrados:</strong> las cifras se calculan solo con pedidos guardados en este navegador. Los datos iniciales de demostración quedan separados.</>
+        )}
+        {' '}Los ingresos incluyen exclusivamente pedidos con estado <strong>Entregado</strong>.
+        {report.financeComplete ? ' Los costos y gastos registrados están completos para estos pedidos; la utilidad se calcula con esos datos.' : ' No hay datos completos de costos y gastos; no se calcula utilidad.'}
       </div>
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <KpiCard title="Ingresos realizados" value={formatCOP(revenue)} subtitle={`${delivered.length} pedidos`} accent />
-        <KpiCard title="Porciones vendidas" value={totalSold} subtitle="Acumulado" />
-        <KpiCard title="Ticket promedio" value={formatCOP(ticketPromedio)} subtitle="Por pedido entregado" />
-        <KpiCard title="Más vendido" value={best?.name || '-'} subtitle={`${best?.sold || 0} porciones`} />
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
+        <KpiCard title="Ingresos realizados" value={formatCOP(report.revenue)} subtitle={`${report.deliveredCount} pedidos entregados`} accent />
+        <KpiCard title="Porciones vendidas" value={report.portionsSold} subtitle="Solo pedidos entregados" />
+        <KpiCard title="Ticket promedio" value={formatCOP(report.averageTicket)} subtitle="Por pedido entregado" />
+        <KpiCard title="Más vendido" value={report.bestProduct?.name || 'Sin ventas'} subtitle={`${report.bestProduct?.portions || 0} porciones`} />
+      </div>
+
+      {report.financeComplete && (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
+          <KpiCard title="Costos registrados" value={formatCOP(report.costs)} subtitle="Pedidos entregados" />
+          <KpiCard title="Gastos registrados" value={formatCOP(report.expenses)} subtitle="Pedidos entregados" />
+          <KpiCard title="Utilidad calculada" value={formatCOP(report.profit)} subtitle="Ingresos − costos − gastos" accent />
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <section className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 min-w-0">
+          <h3 className="font-bold text-[#3D0808]">Ingresos por fecha (COP)</h3>
+          <p className="text-xs text-stone-500 mt-1 mb-4">Solo pedidos entregados • {selectedPeriodLabel}</p>
+          {report.deliveredCount === 0 ? (
+            <div className="h-56 rounded-xl bg-[#FDF9F2] flex items-center justify-center text-center px-4 text-sm text-stone-600">No hay ventas entregadas en este periodo.</div>
+          ) : (
+            <div className="h-56 sm:h-64 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={report.chartSales} margin={{ top: 8, right: 6, left: 4, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#eee" />
+                  <XAxis dataKey="label" tick={{ fontSize: 10 }} interval="preserveStartEnd" />
+                  <YAxis tick={{ fontSize: 10 }} tickFormatter={value => `$${Math.round(value / 1000)}k`} width={48} />
+                  <Tooltip formatter={value => formatCOP(value)} labelFormatter={label => `Fecha: ${label}`} />
+                  <Bar dataKey="revenue" name="Ingresos realizados" fill="#4E0D0D" radius={[6, 6, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </section>
+
+        <section className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 min-w-0">
+          <h3 className="font-bold text-[#3D0808]">Platos más vendidos</h3>
+          <p className="text-xs text-stone-500 mt-1 mb-4">Porciones agrupadas desde pedidos entregados</p>
+          {report.products.length === 0 ? (
+            <div className="h-56 rounded-xl bg-[#FDF9F2] flex items-center justify-center text-center px-4 text-sm text-stone-600">No hay productos vendidos en este periodo.</div>
+          ) : (
+            <div className="h-56 sm:h-64 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={report.products.slice(0, 5)} layout="vertical" margin={{ top: 4, right: 12, left: 4, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#eee" />
+                  <XAxis type="number" tick={{ fontSize: 10 }} allowDecimals={false} />
+                  <YAxis type="category" dataKey="name" width={118} tick={{ fontSize: 10 }} />
+                  <Tooltip formatter={(value, name) => [value, name === 'portions' ? 'Porciones' : name]} />
+                  <Bar dataKey="portions" name="Porciones vendidas" fill="#C9A461" radius={[0, 6, 6, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </section>
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <section className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 overflow-hidden">
+          <h3 className="font-bold text-[#3D0808] mb-3">Detalle de productos entregados</h3>
+          {report.products.length === 0 ? <p className="text-sm text-stone-500">Sin productos vendidos para este periodo.</p> : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[420px] text-xs text-left">
+                <thead className="bg-[#FDF9F2] text-stone-600"><tr><th className="p-2.5">Plato</th><th className="p-2.5 text-right">Porciones</th><th className="p-2.5 text-right">Ingresos</th></tr></thead>
+                <tbody className="divide-y divide-stone-100">{report.products.slice(0, 8).map(product => <tr key={product.id}><td className="p-2.5 font-medium text-[#3D0808]">{product.name}</td><td className="p-2.5 text-right">{product.portions}</td><td className="p-2.5 text-right">{formatCOP(product.revenue)}</td></tr>)}</tbody>
+              </table>
+            </div>
+          )}
+        </section>
+        <section className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 overflow-hidden">
+          <h3 className="font-bold text-[#3D0808] mb-3">Ventas por fecha</h3>
+          {report.deliveredCount === 0 ? <p className="text-sm text-stone-500">No hay ventas para desglosar por fecha.</p> : (
+            <div className="max-h-72 overflow-auto">
+              <table className="w-full min-w-[360px] text-xs text-left">
+                <thead className="sticky top-0 bg-[#FDF9F2] text-stone-600"><tr><th className="p-2.5">Fecha</th><th className="p-2.5 text-right">Pedidos entregados</th><th className="p-2.5 text-right">Ingresos</th></tr></thead>
+                <tbody className="divide-y divide-stone-100">{report.dailySales.filter(day => day.orders > 0).map(day => <tr key={day.date}><td className="p-2.5">{new Date(`${day.date}T12:00:00`).toLocaleDateString('es-CO')}</td><td className="p-2.5 text-right">{day.orders}</td><td className="p-2.5 text-right">{formatCOP(day.revenue)}</td></tr>)}</tbody>
+              </table>
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );
