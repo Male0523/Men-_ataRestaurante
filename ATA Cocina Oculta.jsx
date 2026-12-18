@@ -12,6 +12,7 @@ import {
   CartesianGrid, AreaChart, Area, PieChart, Pie, Cell
 } from 'recharts';
 import { buildReportData, exportReportExcel, exportReportPdf, formatPeriodLabel, getPeriodBounds, isDemoOrder } from './src/reporting.js';
+import { adjustInventory, calculateInventory, changeOrderStatus, createOrder, editOrder, getActiveMenu, getPublicMenuDishes, migrateWorkflow, publishMenu, recordWaste, requestMenuAuthorization, saveDish, saveMenuDraft, selectCatalog } from './src/workflow.js';
 
 // --- STORAGE KEYS ---
 const STORAGE_KEYS = {
@@ -20,7 +21,8 @@ const STORAGE_KEYS = {
   ORDERS: 'ata_orders_v1',
   EXPORTS: 'ata_exports_v1',
   SETTINGS: 'ata_settings_v1',
-  AUTH: 'ata_admin_auth_v1'
+  AUTH: 'ata_admin_auth_v1',
+  WORKFLOW: 'ata_workflow_v2'
 };
 
 // --- FORMATTERS ---
@@ -279,6 +281,23 @@ const loadState = (key, fallback) => {
   }
 };
 
+const loadWorkflow = () => {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEYS.WORKFLOW);
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      if (parsed?.schemaVersion === 2 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus)) return parsed;
+    }
+  } catch (error) {
+    console.error('No fue posible leer el flujo guardado de inventario y pedidos:', error);
+  }
+  return migrateWorkflow({
+    catalog: loadState(STORAGE_KEYS.CATALOG, DEFAULT_CATALOG),
+    menus: loadState(STORAGE_KEYS.MENUS, DEFAULT_MENUS),
+    orders: loadState(STORAGE_KEYS.ORDERS, DEFAULT_ORDERS)
+  });
+};
+
 // --- BOTANICAL DECOR SVG ---
 const GoldLeafDivider = ({ className = '' }) => (
   <div className={`flex items-center justify-center gap-3 ${className}`}>
@@ -293,6 +312,7 @@ const StatusBadge = ({ status }) => {
     'Publicado': 'bg-emerald-100 text-emerald-800 border-emerald-200',
     'Programado': 'bg-blue-100 text-blue-800 border-blue-200',
     'Borrador': 'bg-amber-100 text-amber-800 border-amber-200',
+    'Pendiente de autorización': 'bg-violet-100 text-violet-800 border-violet-200',
     'Finalizado': 'bg-stone-200 text-stone-700 border-stone-300',
     'Entregado': 'bg-emerald-100 text-emerald-800 border-emerald-200',
     'Confirmado': 'bg-blue-100 text-blue-800 border-blue-200',
@@ -325,18 +345,42 @@ export default function App() {
 
   // Persisted State
   const [settings, setSettings] = useState(() => loadState(STORAGE_KEYS.SETTINGS, DEFAULT_SETTINGS));
-  const [catalog, setCatalog] = useState(() => loadState(STORAGE_KEYS.CATALOG, DEFAULT_CATALOG));
-  const [menus, setMenus] = useState(() => loadState(STORAGE_KEYS.MENUS, DEFAULT_MENUS));
-  const [orders, setOrders] = useState(() => loadState(STORAGE_KEYS.ORDERS, DEFAULT_ORDERS));
+  const [workflow, setWorkflow] = useState(loadWorkflow);
+  const workflowRef = useRef(workflow);
+  workflowRef.current = workflow;
+  const catalog = useMemo(() => selectCatalog(workflow), [workflow]);
+  const menus = workflow.menus;
+  const orders = workflow.orders;
   const [exportHistory, setExportHistory] = useState(() => loadState(STORAGE_KEYS.EXPORTS, DEFAULT_EXPORTS));
   const [isAdminAuth, setIsAdminAuth] = useState(() => loadState(STORAGE_KEYS.AUTH, false));
 
   useEffect(() => { localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings)); }, [settings]);
-  useEffect(() => { localStorage.setItem(STORAGE_KEYS.CATALOG, JSON.stringify(catalog)); }, [catalog]);
-  useEffect(() => { localStorage.setItem(STORAGE_KEYS.MENUS, JSON.stringify(menus)); }, [menus]);
-  useEffect(() => { localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(orders)); }, [orders]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.WORKFLOW, JSON.stringify(workflow));
+    } catch (error) {
+      console.error('No fue posible guardar inventario, pedidos y menús:', error);
+    }
+  }, [workflow]);
   useEffect(() => { localStorage.setItem(STORAGE_KEYS.EXPORTS, JSON.stringify(exportHistory)); }, [exportHistory]);
   useEffect(() => { localStorage.setItem(STORAGE_KEYS.AUTH, JSON.stringify(isAdminAuth)); }, [isAdminAuth]);
+
+  useEffect(() => {
+    const syncWorkflow = (event) => {
+      if (event.key !== STORAGE_KEYS.WORKFLOW || !event.newValue) return;
+      try {
+        const next = JSON.parse(event.newValue);
+        if (next?.schemaVersion === 2) {
+          workflowRef.current = next;
+          setWorkflow(next);
+        }
+      } catch (error) {
+        console.error('No fue posible sincronizar cambios de otra pestaña:', error);
+      }
+    };
+    window.addEventListener('storage', syncWorkflow);
+    return () => window.removeEventListener('storage', syncWorkflow);
+  }, []);
 
   // Navigation State
   // views: 'home' | 'menu' | 'login' | 'admin'
@@ -352,6 +396,28 @@ export default function App() {
     setTimeout(() => setToast(null), 3500);
   };
 
+  const commitWorkflow = (transition, successMessage = '') => {
+    try {
+      let latest = workflowRef.current;
+      const saved = localStorage.getItem(STORAGE_KEYS.WORKFLOW);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.schemaVersion === 2) latest = parsed;
+      }
+      const next = transition(latest);
+      if (next === latest) return true;
+      localStorage.setItem(STORAGE_KEYS.WORKFLOW, JSON.stringify(next));
+      workflowRef.current = next;
+      setWorkflow(next);
+      if (successMessage) showToast(successMessage);
+      return true;
+    } catch (error) {
+      console.error('No se pudo guardar la operación del pedido o inventario:', error);
+      showToast(error.message || 'No se pudo guardar el cambio. Intenta nuevamente.', 'error');
+      return false;
+    }
+  };
+
   // Cart State (Customer)
   const [cart, setCart] = useState([]);
   const [cartOpen, setCartOpen] = useState(false);
@@ -363,25 +429,26 @@ export default function App() {
 
   // Active Published & Authorized Menu
   const activeMenu = useMemo(() => {
-    return menus.find(m => m.status === 'Publicado' && m.authorized) || null;
-  }, [menus]);
+    return getActiveMenu(workflow);
+  }, [workflow]);
 
   const activeMenuDishes = useMemo(() => {
-    if (!activeMenu) return [];
-    return activeMenu.dishIds
-      .map(id => catalog.find(d => d.id === id))
-      .filter(Boolean)
-      .filter(d => d.active);
-  }, [activeMenu, catalog]);
+    return getPublicMenuDishes(workflow);
+  }, [workflow]);
 
   // Cart helpers
   const addToCart = (dish, qty = 1, notes = '') => {
+    const available = Math.max(0, Number(calculateInventory(workflowRef.current, dish.id)?.available) || 0);
+    if (available < 1) {
+      showToast(`${dish.name} ya no tiene porciones disponibles.`, 'error');
+      return;
+    }
     setCart(prev => {
       const existing = prev.find(i => i.dishId === dish.id);
       if (existing) {
         return prev.map(i =>
           i.dishId === dish.id
-            ? { ...i, qty: Math.min(dish.available || 20, i.qty + qty), notes: notes || i.notes }
+            ? { ...i, qty: Math.min(available, i.qty + qty), notes: notes || i.notes }
             : i
         );
       }
@@ -389,7 +456,9 @@ export default function App() {
         dishId: dish.id,
         name: dish.name,
         price: dish.price,
-        qty,
+        unitPrice: dish.price,
+        subtotal: dish.price * Math.min(available, qty),
+        qty: Math.min(available, qty),
         notes,
         image: getDishImage(dish)
       }];
@@ -398,10 +467,12 @@ export default function App() {
   };
 
   const updateCartQty = (dishId, delta) => {
-    setCart(prev => prev
-      .map(i => i.dishId === dishId ? { ...i, qty: i.qty + delta } : i)
-      .filter(i => i.qty > 0)
-    );
+    const available = Math.max(0, Number(calculateInventory(workflowRef.current, dishId)?.available) || 0);
+    setCart(prev => prev.map((item) => {
+      if (item.dishId !== dishId) return item;
+      const qty = Math.max(0, Math.min(available, item.qty + delta));
+      return { ...item, qty, subtotal: qty * item.price };
+    }).filter((item) => item.qty > 0));
   };
 
   const removeFromCart = (dishId) => {
@@ -418,7 +489,11 @@ export default function App() {
       showToast('Por favor completa nombre, teléfono y dirección.', 'error');
       return;
     }
-    const orderId = `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
+    if (!cart.length) {
+      showToast('Agrega al menos un producto antes de registrar el pedido.', 'error');
+      return;
+    }
+    const orderId = `ORD-${crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`}`;
     const newOrder = {
       id: orderId,
       date: todayISO(),
@@ -429,11 +504,27 @@ export default function App() {
       notes: customerForm.notes.trim(),
       status: 'Pendiente de confirmación',
       isDemo: false,
-      items: cart.map(i => ({ dishId: i.dishId, name: i.name, price: i.price, qty: i.qty, notes: i.notes })),
-      total: cartTotal
+      menuId: activeMenu?.id || null,
+      menuVersion: activeMenu?.version || null,
+      items: cart.map(i => ({ dishId: i.dishId, name: i.name, price: i.price, unitPrice: i.price, qty: i.qty, subtotal: i.price * i.qty, notes: i.notes })),
+      total: cart.reduce((sum, item) => sum + item.price * item.qty, 0)
     };
 
-    setOrders(prev => [newOrder, ...prev]);
+    const saved = commitWorkflow((current) => {
+      const menu = getActiveMenu(current);
+      const publishedItems = (menu?.publishedSnapshot || menu?.items || []).filter((item) => item.active && item.menuAvailable);
+      const publishedById = new Map(publishedItems.map((item) => [item.dishId, item]));
+      if (!menu || cart.some((item) => !publishedById.has(item.dishId) || Number(publishedById.get(item.dishId).price) !== Number(item.price))) {
+        throw new Error('El menú cambió. Actualiza la página y revisa los precios antes de registrar el pedido.');
+      }
+      return createOrder(current, {
+        ...newOrder,
+        menuId: menu.id,
+        menuVersion: menu.version,
+        menuSnapshot: { id: menu.id, title: menu.title, version: menu.version, date: menu.date }
+      });
+    });
+    if (!saved) return;
 
     const lines = [
       `Hola *${settings.businessName}*! Quiero realizar el siguiente pedido:`,
@@ -443,7 +534,7 @@ export default function App() {
       '*Platos:*',
       ...cart.map(i => `- ${i.qty}x ${i.name} (${formatCOP(i.price * i.qty)})${i.notes ? ` [Obs: ${i.notes}]` : ''}`),
       '',
-      `*Total: ${formatCOP(cartTotal)}*`,
+      `*Total: ${formatCOP(newOrder.total)}*`,
       '',
       '*Datos de entrega:*',
       `Nombre: ${newOrder.customerName}`,
@@ -459,38 +550,17 @@ export default function App() {
     showToast('Pedido registrado como pendiente de confirmación.');
   };
 
-  // Order status update (Admin) — updates Inventory!
+  const saveDishRecord = (dish, editingId, reason) => commitWorkflow((current) => saveDish(current, dish, editingId, reason), editingId ? 'Plato actualizado.' : 'Plato agregado al catálogo.');
+  const saveMenuRecord = (form, menuId) => commitWorkflow((current) => saveMenuDraft(current, form, menuId), 'Borrador de menú guardado.');
+  const requestMenuApproval = (menuId) => commitWorkflow((current) => requestMenuAuthorization(current, menuId), 'Solicitud de autorización registrada.');
+  const publishMenuVersion = (menuId) => commitWorkflow((current) => publishMenu(current, menuId), 'Menú autorizado y publicado.');
+  const adjustDishInventory = (dishId, delta, reason) => commitWorkflow((current) => adjustInventory(current, dishId, delta, reason), 'Ajuste de inventario registrado.');
+  const recordDishWaste = (dishId, qty, reason) => commitWorkflow((current) => recordWaste(current, dishId, qty, reason), 'Merma registrada.');
+  const saveOrderRecord = (orderId, changes, options) => commitWorkflow((current) => editOrder(current, orderId, changes, options), 'Pedido actualizado con trazabilidad.');
+
+  // Order status and inventory are committed as one domain transaction.
   const updateOrderStatus = (orderId, newStatus) => {
-    const order = orders.find(o => o.id === orderId);
-    if (!order || order.status === newStatus) return;
-
-    const oldStatus = order.status;
-    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: newStatus } : o));
-
-    // Adjust inventory based on transition
-    setCatalog(prev => prev.map(dish => {
-      const item = order.items.find(i => i.dishId === dish.id);
-      if (!item) return dish;
-      const qty = item.qty;
-      let { available, reserved, sold } = dish;
-
-      if (oldStatus === 'Pendiente de confirmación' && newStatus === 'Confirmado') {
-        available = Math.max(0, available - qty);
-        reserved += qty;
-      } else if ((oldStatus === 'Confirmado' || oldStatus === 'En preparación') && newStatus === 'Entregado') {
-        reserved = Math.max(0, reserved - qty);
-        sold += qty;
-      } else if (oldStatus === 'Pendiente de confirmación' && newStatus === 'Entregado') {
-        available = Math.max(0, available - qty);
-        sold += qty;
-      } else if ((oldStatus === 'Confirmado' || oldStatus === 'En preparación') && newStatus === 'Cancelado') {
-        reserved = Math.max(0, reserved - qty);
-        available += qty;
-      }
-      return { ...dish, available, reserved, sold };
-    }));
-
-    showToast(`Pedido ${orderId} actualizado a "${newStatus}"`);
+    commitWorkflow((current) => changeOrderStatus(current, orderId, newStatus), `Pedido ${orderId} actualizado a "${newStatus}"`);
   };
 
   // Scroll helper
@@ -699,9 +769,10 @@ export default function App() {
             {adminTab === 'menus' && (
               <AdminMenus
                 menus={menus}
-                setMenus={setMenus}
                 catalog={catalog}
-                setCatalog={setCatalog}
+                saveMenu={saveMenuRecord}
+                requestApproval={requestMenuApproval}
+                publishMenu={publishMenuVersion}
                 showToast={showToast}
                 setAdminTab={setAdminTab}
               />
@@ -709,7 +780,7 @@ export default function App() {
             {adminTab === 'catalogo' && (
               <AdminCatalog
                 catalog={catalog}
-                setCatalog={setCatalog}
+                saveDish={saveDishRecord}
                 showToast={showToast}
               />
             )}
@@ -718,13 +789,15 @@ export default function App() {
                 orders={orders}
                 catalog={catalog}
                 updateOrderStatus={updateOrderStatus}
+                saveOrder={saveOrderRecord}
               />
             )}
             {adminTab === 'inventario' && (
               <AdminInventory
                 catalog={catalog}
-                setCatalog={setCatalog}
-                showToast={showToast}
+                movements={workflow.inventoryMovements}
+                adjustInventory={adjustDishInventory}
+                recordWaste={recordDishWaste}
               />
             )}
             {adminTab === 'reportes' && (
@@ -1383,7 +1456,7 @@ function PublicMenuView({ activeMenu, dishes, addToCart, cartCount, cartTotal, o
           </div>
           <p className="text-xs sm:text-sm text-[#2B1410]/75 mt-1 flex-1 leading-relaxed">{dish.description}</p>
           <p className={`text-xs font-semibold mt-2 ${soldOut ? 'text-red-600' : dish.available <= dish.minStock ? 'text-amber-700' : 'text-emerald-700'}`}>
-            {soldOut ? 'Agotado por hoy' : `${dish.available} porciones disponibles`}
+            {soldOut ? 'Agotado por hoy' : dish.available <= dish.minStock ? `Disponibilidad limitada · ${dish.available} porciones` : `${dish.available} porciones disponibles`}
           </p>
 
           <input
@@ -1692,61 +1765,43 @@ function KpiCard({ title, value, subtitle, accent, warn }) {
 // ==========================================
 // ADMIN MODULE 2: GESTIÓN DE MENÚS
 // ==========================================
-function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
+function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, showToast, setAdminTab }) {
+  const emptyForm = { title: '', date: todayISO(), notes: '', items: [] };
   const [creating, setCreating] = useState(false);
-  const [form, setForm] = useState({
-    title: '', date: todayISO(), notes: '', dishIds: [], status: 'Borrador'
-  });
+  const [editingId, setEditingId] = useState(null);
+  const [form, setForm] = useState(emptyForm);
 
-  const handleCreate = (e) => {
-    e.preventDefault();
-    if (!form.title.trim() || form.dishIds.length === 0) {
-      showToast('Agrega un título y selecciona al menos un plato.', 'error');
-      return;
+  const startEdit = (menu) => {
+    setEditingId(menu.id);
+    setForm({ title: menu.title, date: menu.date, notes: menu.notes || '', items: structuredClone(menu.items || []) });
+    setCreating(true);
+  };
+
+  const handleSave = (event) => {
+    event.preventDefault();
+    if (saveMenu(form, editingId)) {
+      setCreating(false);
+      setEditingId(null);
+      setForm({ ...emptyForm, date: todayISO() });
     }
-    const newMenu = {
-      id: `menu-${Date.now()}`,
-      title: form.title.trim(),
-      date: form.date,
-      version: 1,
-      status: form.status === 'Publicado' ? 'Borrador' : form.status,
-      authorized: false,
-      authorizedAt: null,
-      dishIds: form.dishIds,
-      notes: form.notes.trim()
-    };
-    setMenus(prev => [newMenu, ...prev]);
-    setCreating(false);
-    setForm({ title: '', date: todayISO(), notes: '', dishIds: [], status: 'Borrador' });
-    showToast('Menú creado como borrador. Autorízalo para publicarlo.');
   };
 
-  const authorizeAndPublish = (menuId) => {
-    setMenus(prev => prev.map(m => {
-      if (m.id === menuId) {
-        return {
-          ...m,
-          status: 'Publicado',
-          authorized: true,
-          authorizedAt: new Date().toISOString(),
-          version: m.authorized ? m.version + 1 : m.version
-        };
-      }
-      // Demote previously published menu to Finalizado
-      if (m.status === 'Publicado') {
-        return { ...m, status: 'Finalizado', authorized: false };
-      }
-      return m;
-    }));
-    showToast('¡Menú autorizado y publicado! Ya es visible para clientes y exportación PNG.');
+  const toggleDish = (dish) => {
+    setForm((previous) => {
+      const existing = previous.items.find((item) => item.dishId === dish.id);
+      return {
+        ...previous,
+        items: existing
+          ? previous.items.filter((item) => item.dishId !== dish.id)
+          : [...previous.items, { dishId: dish.id, name: dish.name, description: dish.description, price: dish.price, isSpecial: dish.isSpecial, active: dish.active, menuAvailable: true, image: getDishImage(dish), objectPosition: dish.objectPosition }]
+      };
+    });
   };
 
-  const toggleDish = (id) => {
-    setForm(prev => ({
-      ...prev,
-      dishIds: prev.dishIds.includes(id) ? prev.dishIds.filter(x => x !== id) : [...prev.dishIds, id]
-    }));
-  };
+  const updateItem = (dishId, field, value) => setForm((previous) => ({
+    ...previous,
+    items: previous.items.map((item) => item.dishId === dishId ? { ...item, [field]: value } : item)
+  }));
 
   return (
     <div className="space-y-6">
@@ -1757,7 +1812,11 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
           </p>
         </div>
         <button
-          onClick={() => setCreating(!creating)}
+          onClick={() => {
+            setCreating(!creating);
+            setEditingId(null);
+            setForm({ ...emptyForm, date: todayISO() });
+          }}
           className="px-4 py-2.5 rounded-xl bg-[#4E0D0D] text-[#E5C787] text-sm font-semibold flex items-center gap-2 hover:bg-[#3D0808]"
         >
           <Plus className="w-4 h-4" />
@@ -1766,8 +1825,8 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
       </div>
 
       {creating && (
-        <form onSubmit={handleCreate} className="bg-white rounded-2xl border border-stone-200 p-5 space-y-4 shadow-sm">
-          <h3 className="font-bold text-[#3D0808]">Crear nuevo menú</h3>
+        <form onSubmit={handleSave} className="bg-white rounded-2xl border border-stone-200 p-5 space-y-4 shadow-sm">
+          <h3 className="font-bold text-[#3D0808]">{editingId ? 'Editar menú — se guardará como nueva versión si ya fue publicado' : 'Crear nuevo menú'}</h3>
           <div className="grid sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-bold mb-1">Título del menú</label>
@@ -1790,24 +1849,25 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
             </div>
           </div>
           <div>
-            <label className="block text-xs font-bold mb-1">Notas (opcional)</label>
-            <input
+            <label className="block text-xs font-bold mb-1">Descripción del menú</label>
+            <textarea
               value={form.notes}
               onChange={e => setForm({ ...form, notes: e.target.value })}
-              placeholder="Ej: Incluye sopa del día"
-              className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm"
+              placeholder="Ej: Incluye sopa del día hasta agotar existencias"
+              rows={2}
+              className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm resize-y"
             />
           </div>
           <div>
-            <label className="block text-xs font-bold mb-2">Selecciona platos del catálogo ({form.dishIds.length})</label>
+            <label className="block text-xs font-bold mb-2">Platos del menú ({form.items.length})</label>
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
               {catalog.map(dish => {
-                const selected = form.dishIds.includes(dish.id);
+                const selected = form.items.some(item => item.dishId === dish.id);
                 return (
                   <button
                     key={dish.id}
                     type="button"
-                    onClick={() => toggleDish(dish.id)}
+                    onClick={() => toggleDish(dish)}
                     className={`flex items-center gap-2.5 p-2 rounded-xl border text-left transition ${
                       selected ? 'border-[#4E0D0D] bg-[#4E0D0D]/5' : 'border-stone-200 hover:bg-stone-50'
                     }`}
@@ -1823,6 +1883,26 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
               })}
             </div>
           </div>
+          {form.items.length > 0 && (
+            <div className="space-y-3">
+              {form.items.map(item => (
+                <div key={item.dishId} className="grid sm:grid-cols-[1fr_140px] gap-3 rounded-xl border border-stone-200 bg-[#FDF9F2] p-3">
+                  <label className="text-xs font-semibold text-stone-700">
+                    {item.name} · descripción publicada
+                    <textarea value={item.description} onChange={event => updateItem(item.dishId, 'description', event.target.value)} rows={2} className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 font-normal" />
+                  </label>
+                  <div className="space-y-2">
+                    <label className="block text-xs font-semibold text-stone-700">Precio COP
+                      <input type="number" min="0" step="100" value={item.price} onChange={event => updateItem(item.dishId, 'price', Number(event.target.value))} className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-sm" />
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold text-stone-700">
+                      <input type="checkbox" checked={item.menuAvailable} onChange={event => updateItem(item.dishId, 'menuAvailable', event.target.checked)} /> Disponible en este menú
+                    </label>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#4E0D0D] text-[#E5C787] text-sm font-semibold">
               Guardar borrador
@@ -1841,8 +1921,10 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
                 <span className="text-xs px-2 py-0.5 rounded bg-stone-100 text-stone-600 font-mono">v{menu.version}</span>
               </div>
               <p className="text-xs text-stone-500">
-                Vigencia: {formatDateReadable(menu.date)} • {menu.dishIds.length} platos seleccionados
+                Vigencia: {formatDateReadable(menu.date)} • {(menu.items || []).length} platos en esta versión
               </p>
+              <p className="text-xs text-stone-500">{menu.notes || 'Sin descripción'}</p>
+              {menu.requestedAt && <p className="text-xs text-blue-700">Solicitud enviada: {new Date(menu.requestedAt).toLocaleString('es-CO')}</p>}
               {menu.authorized && (
                 <p className="text-xs text-emerald-700 font-medium flex items-center gap-1">
                   <ShieldCheck className="w-3.5 h-3.5" /> Autorizado oficialmente para publicación y exportación PNG
@@ -1850,15 +1932,26 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {menu.status !== 'Publicado' ? (
-                <button
-                  onClick={() => authorizeAndPublish(menu.id)}
-                  className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <ShieldCheck className="w-4 h-4" />
-                  Autorizar y publicar
+              {['Borrador', 'Finalizado'].includes(menu.status) && (
+                <button onClick={() => startEdit(menu)} className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 text-xs font-semibold flex items-center gap-1.5">
+                  <FileText className="w-4 h-4" /> Editar menú
                 </button>
-              ) : (
+              )}
+              {menu.status === 'Borrador' && (
+                <button onClick={() => requestApproval(menu.id)} className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4" /> Solicitar autorización
+                </button>
+              )}
+              {menu.status === 'Pendiente de autorización' && (
+                <button onClick={() => publishMenu(menu.id)} className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4" /> Autorizar y publicar
+                </button>
+              )}
+              {menu.status === 'Publicado' && (
+                <>
+                  <button onClick={() => startEdit(menu)} className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 text-xs font-semibold flex items-center gap-1.5">
+                    <FileText className="w-4 h-4" /> Editar menú
+                  </button>
                 <button
                   onClick={() => setAdminTab('exportaciones')}
                   className="px-4 py-2 rounded-xl bg-[#4E0D0D] hover:bg-[#3D0808] text-[#E5C787] text-xs font-semibold flex items-center gap-1.5"
@@ -1866,6 +1959,7 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
                   <Download className="w-4 h-4" />
                   Exportar menú como imagen
                 </button>
+                </>
               )}
             </div>
           </div>
@@ -1878,10 +1972,11 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
 // ==========================================
 // ADMIN MODULE 3: CATÁLOGO DE PLATOS (REAL DEVICE UPLOAD)
 // ==========================================
-function AdminCatalog({ catalog, setCatalog, showToast }) {
+function AdminCatalog({ catalog, saveDish, showToast }) {
   const [editingId, setEditingId] = useState(null);
   const [uploadError, setUploadError] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [stockReason, setStockReason] = useState('');
   const fileInputRef = useRef(null);
 
   const emptyForm = {
@@ -1924,8 +2019,7 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
       return;
     }
     if (editingId) {
-      setCatalog(prev => prev.map(d => d.id === editingId ? { ...d, ...form, price: Number(form.price), available: Number(form.available) } : d));
-      showToast('Plato actualizado correctamente.');
+      if (!saveDish({ ...form, price: Number(form.price), available: Number(form.available) }, editingId, stockReason)) return;
     } else {
       const newDish = {
         id: `dish-${Date.now()}`,
@@ -1939,11 +2033,11 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
         minStock: 5,
         demoImage: 'https://images.unsplash.com/photo-1598515214211-89d3c73ae83b?auto=format&fit=crop&w=900&q=80'
       };
-      setCatalog(prev => [newDish, ...prev]);
-      showToast('Plato agregado al catálogo.');
+      if (!saveDish(newDish, null, '')) return;
     }
     setForm(emptyForm);
     setEditingId(null);
+    setStockReason('');
   };
 
   const startEdit = (dish) => {
@@ -1958,6 +2052,7 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
       uploadedImage: dish.uploadedImage || null,
       objectPosition: dish.objectPosition || 'center'
     });
+    setStockReason('');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -2050,8 +2145,11 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
           </div>
           {/* 6. Porciones */}
           <div>
-            <label className="block text-xs font-bold text-[#3D0808] mb-1">6. Porciones disp.</label>
+            <label className="block text-xs font-bold text-[#3D0808] mb-1">6. Porciones iniciales / ajuste de disponibles</label>
             <input type="number" min="0" value={form.available} onChange={e => setForm({ ...form, available: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm" />
+            {editingId && Number(form.available) !== catalog.find(dish => dish.id === editingId)?.available && (
+              <input value={stockReason} onChange={event => setStockReason(event.target.value)} required placeholder="Observación obligatoria del ajuste" className="mt-2 w-full px-3 py-2 rounded-xl border border-amber-300 text-xs" />
+            )}
           </div>
         </div>
 
@@ -2120,11 +2218,40 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
 // ==========================================
 // ADMIN MODULE 4: GESTIÓN DE PEDIDOS
 // ==========================================
-function AdminOrders({ orders, updateOrderStatus }) {
+function AdminOrders({ orders, catalog, updateOrderStatus, saveOrder }) {
   const [filterStatus, setFilterStatus] = useState('Todos');
+  const [editing, setEditing] = useState(null);
+  const [addingDishId, setAddingDishId] = useState('');
   const statuses = ['Todos', 'Pendiente de confirmación', 'Confirmado', 'En preparación', 'Entregado', 'Cancelado'];
 
   const filtered = filterStatus === 'Todos' ? orders : orders.filter(o => o.status === filterStatus);
+
+  const startEdit = (order) => {
+    setEditing({ ...structuredClone(order), correction: order.status === 'Entregado', correctionReason: '' });
+    setAddingDishId(catalog.find((dish) => dish.active && dish.available > 0)?.id || '');
+  };
+
+  const updateItem = (index, field, value) => setEditing((current) => ({
+    ...current,
+    items: current.items.map((item, itemIndex) => itemIndex === index ? { ...item, [field]: value, subtotal: field === 'qty' ? item.price * Number(value) : item.subtotal } : item)
+  }));
+
+  const addDish = () => {
+    const dish = catalog.find((item) => item.id === addingDishId);
+    if (!dish) return;
+    const existingIndex = editing.items.findIndex((item) => item.dishId === dish.id);
+    if (existingIndex >= 0) {
+      updateItem(existingIndex, 'qty', editing.items[existingIndex].qty + 1);
+      return;
+    }
+    setEditing((current) => ({ ...current, items: [...current.items, { dishId: dish.id, name: dish.name, price: dish.price, unitPrice: dish.price, qty: 1, subtotal: dish.price, notes: '' }] }));
+  };
+
+  const submitEdit = (event) => {
+    event.preventDefault();
+    const saved = saveOrder(editing.id, editing, { correction: editing.correction, reason: editing.correctionReason });
+    if (saved) setEditing(null);
+  };
 
   return (
     <div className="space-y-4">
@@ -2170,7 +2297,11 @@ function AdminOrders({ orders, updateOrderStatus }) {
 
             <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center gap-2">
               <span className="text-xs text-stone-500 mr-1">Cambiar estado:</span>
-              {['Confirmado', 'En preparación', 'Entregado', 'Cancelado'].map(st => (
+              {(
+                order.status === 'Pendiente de confirmación' ? ['Confirmado', 'Cancelado'] :
+                order.status === 'Confirmado' ? ['En preparación', 'Entregado', 'Cancelado'] :
+                order.status === 'En preparación' ? ['Entregado', 'Cancelado'] : []
+              ).map(st => (
                 <button
                   key={st}
                   disabled={order.status === st}
@@ -2180,10 +2311,47 @@ function AdminOrders({ orders, updateOrderStatus }) {
                   {st}
                 </button>
               ))}
+              {order.status !== 'Cancelado' && (
+                <button onClick={() => startEdit(order)} className="px-3 py-1 rounded-lg border border-[#C9A461] text-xs font-semibold text-[#4E0D0D] hover:bg-[#FDF9F2]">
+                  {order.status === 'Entregado' ? 'Corregir con trazabilidad' : 'Editar pedido'}
+                </button>
+              )}
             </div>
           </div>
         ))}
       </div>
+
+      {editing && (
+        <form onSubmit={submitEdit} className="fixed inset-0 z-50 bg-black/50 p-3 sm:p-6 flex items-center justify-center">
+          <div className="w-full max-w-3xl max-h-[92vh] overflow-y-auto bg-[#FDF9F2] rounded-2xl p-4 sm:p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div><h3 className="text-lg font-bold text-[#3D0808]">{editing.correction ? 'Corregir pedido entregado' : `Editar pedido ${editing.id}`}</h3><p className="text-xs text-stone-600 mt-1">El total se recalcula y cada cambio conserva el snapshot anterior.</p></div>
+              <button type="button" onClick={() => setEditing(null)} className="p-2 rounded-lg hover:bg-stone-200" aria-label="Cerrar edición"><X className="w-5 h-5" /></button>
+            </div>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <label className="text-xs font-semibold">Cliente<input value={editing.customerName || ''} onChange={event => setEditing({ ...editing, customerName: event.target.value })} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm" /></label>
+              <label className="text-xs font-semibold">Teléfono<input value={editing.phone || ''} onChange={event => setEditing({ ...editing, phone: event.target.value })} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm" /></label>
+              <label className="text-xs font-semibold sm:col-span-2">Dirección<input value={editing.address || ''} onChange={event => setEditing({ ...editing, address: event.target.value })} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm" /></label>
+              <label className="text-xs font-semibold sm:col-span-2">Observaciones<textarea value={editing.notes || ''} onChange={event => setEditing({ ...editing, notes: event.target.value })} rows={2} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm" /></label>
+            </div>
+            <div className="space-y-2">
+              {editing.items.map((item, index) => (
+                <div key={`${item.dishId}-${index}`} className="grid grid-cols-[1fr_84px_38px] sm:grid-cols-[1fr_110px_40px] gap-2 items-center rounded-xl bg-white border border-stone-200 p-3">
+                  <div className="min-w-0"><p className="truncate text-sm font-semibold text-[#3D0808]">{item.name}</p><p className="text-xs text-stone-500">{formatCOP(item.price)} c/u · {formatCOP(item.price * item.qty)}</p><input value={item.notes || ''} onChange={event => updateItem(index, 'notes', event.target.value)} placeholder="Observación del plato" className="mt-1 w-full rounded-md border border-stone-200 px-2 py-1 text-xs" /></div>
+                  <input type="number" min="1" step="1" value={item.qty} onChange={event => updateItem(index, 'qty', event.target.value === '' ? 1 : Number(event.target.value))} className="w-full rounded-lg border border-stone-300 px-2 py-2 text-center text-sm" aria-label={`Cantidad de ${item.name}`} />
+                  <button type="button" onClick={() => setEditing({ ...editing, items: editing.items.filter((_, itemIndex) => itemIndex !== index) })} className="p-2 rounded-lg text-red-700 hover:bg-red-50" aria-label={`Retirar ${item.name}`}><Trash2 className="w-4 h-4" /></button>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <select value={addingDishId} onChange={event => setAddingDishId(event.target.value)} className="flex-1 rounded-lg border border-stone-300 px-3 py-2 text-sm">{catalog.filter(dish => dish.active).map(dish => <option key={dish.id} value={dish.id}>{dish.name} · {dish.available} disponibles</option>)}</select>
+              <button type="button" onClick={addDish} className="px-4 py-2 rounded-lg border border-stone-300 text-sm font-semibold">Añadir producto</button>
+            </div>
+            {editing.correction && <label className="block text-xs font-semibold text-amber-900">Motivo obligatorio de corrección<textarea required value={editing.correctionReason} onChange={event => setEditing({ ...editing, correctionReason: event.target.value })} rows={2} className="mt-1 w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm" /></label>}
+            <div className="flex items-center justify-between border-t border-stone-200 pt-3"><span className="text-base font-bold text-[#3D0808]">Total: {formatCOP(editing.items.reduce((sum, item) => sum + Number(item.price) * Number(item.qty), 0))}</span><div className="flex gap-2"><button type="button" onClick={() => setEditing(null)} className="px-4 py-2 rounded-lg border border-stone-300 text-sm">Cancelar</button><button type="submit" className="px-4 py-2 rounded-lg bg-[#4E0D0D] text-[#E5C787] text-sm font-bold">Guardar cambios</button></div></div>
+          </div>
+        </form>
+      )}
     </div>
   );
 }
@@ -2191,64 +2359,76 @@ function AdminOrders({ orders, updateOrderStatus }) {
 // ==========================================
 // ADMIN MODULE 5: INVENTARIO POR PORCIONES
 // ==========================================
-function AdminInventory({ catalog, setCatalog, showToast }) {
-  const adjustStock = (dishId, field, delta) => {
-    setCatalog(prev => prev.map(d => {
-      if (d.id !== dishId) return d;
-      const val = Math.max(0, (d[field] || 0) + delta);
-      return { ...d, [field]: val };
-    }));
-    showToast('Inventario actualizado.');
+function AdminInventory({ catalog, movements, adjustInventory, recordWaste }) {
+  const [dishId, setDishId] = useState(catalog[0]?.id || '');
+  const [type, setType] = useState('Ajuste manual');
+  const [direction, setDirection] = useState('entrada');
+  const [quantity, setQuantity] = useState('1');
+  const [reason, setReason] = useState('');
+  const [error, setError] = useState('');
+
+  const submitMovement = (event) => {
+    event.preventDefault();
+    setError('');
+    const qty = Number(quantity);
+    const saved = type === 'Merma'
+      ? recordWaste(dishId, qty, reason)
+      : adjustInventory(dishId, direction === 'entrada' ? qty : -qty, reason);
+    if (saved) {
+      setReason('');
+      setQuantity('1');
+    }
   };
 
+  const latestMovements = [...movements].reverse().slice(0, 25);
   return (
-    <div className="bg-white rounded-2xl border border-stone-200 overflow-x-auto">
-      <table className="w-full text-sm text-left">
-        <thead className="bg-[#FDF9F2] border-b border-stone-200 text-xs uppercase text-stone-600">
-          <tr>
-            <th className="p-4">Plato</th>
-            <th className="p-4 text-center">Preparadas</th>
-            <th className="p-4 text-center">Disponibles</th>
-            <th className="p-4 text-center">Reservadas</th>
-            <th className="p-4 text-center">Vendidas</th>
-            <th className="p-4 text-center">Merma</th>
-            <th className="p-4 text-center">Estado</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-stone-100">
-          {catalog.map(dish => {
-            const low = dish.available <= dish.minStock;
-            return (
-              <tr key={dish.id} className="hover:bg-stone-50">
-                <td className="p-4 font-semibold text-[#3D0808] flex items-center gap-2.5">
-                  <img src={getDishImage(dish)} alt={dish.name} className="w-9 h-9 rounded-lg object-cover shrink-0" />
-                  <span>{dish.name}</span>
-                </td>
-                <td className="p-4 text-center">{dish.prepared}</td>
-                <td className="p-4 text-center">
-                  <div className="inline-flex items-center gap-1.5">
-                    <button onClick={() => adjustStock(dish.id, 'available', -1)} className="w-6 h-6 rounded border text-xs">-</button>
-                    <span className={`font-bold w-6 ${low ? 'text-red-600' : 'text-emerald-700'}`}>{dish.available}</span>
-                    <button onClick={() => adjustStock(dish.id, 'available', 1)} className="w-6 h-6 rounded border text-xs">+</button>
-                  </div>
-                </td>
-                <td className="p-4 text-center text-blue-700 font-semibold">{dish.reserved}</td>
-                <td className="p-4 text-center font-semibold">{dish.sold}</td>
-                <td className="p-4 text-center">{dish.waste}</td>
-                <td className="p-4 text-center">
-                  {low ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-700">
-                      <AlertTriangle className="w-3 h-3" /> Stock bajo
-                    </span>
-                  ) : (
-                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">OK</span>
-                  )}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+    <div className="space-y-5">
+      <div className="bg-white rounded-2xl border border-stone-200 overflow-x-auto">
+        <table className="w-full min-w-[720px] text-sm text-left">
+          <thead className="bg-[#FDF9F2] border-b border-stone-200 text-xs uppercase text-stone-600">
+            <tr><th className="p-4">Plato</th><th className="p-4 text-center">Preparadas</th><th className="p-4 text-center">Disponibles</th><th className="p-4 text-center">Reservadas</th><th className="p-4 text-center">Vendidas</th><th className="p-4 text-center">Merma</th><th className="p-4 text-center">Estado</th></tr>
+          </thead>
+          <tbody className="divide-y divide-stone-100">
+            {catalog.map(dish => {
+              const low = dish.available <= dish.minStock;
+              return (
+                <tr key={dish.id} className="hover:bg-stone-50">
+                  <td className="p-4 font-semibold text-[#3D0808] flex items-center gap-2.5"><img src={getDishImage(dish)} alt={dish.name} className="w-9 h-9 rounded-lg object-cover shrink-0" /><span>{dish.name}</span></td>
+                  <td className="p-4 text-center">{dish.prepared}</td>
+                  <td className={`p-4 text-center font-bold ${low ? 'text-red-600' : 'text-emerald-700'}`}>{dish.available}</td>
+                  <td className="p-4 text-center text-blue-700 font-semibold">{dish.reserved}</td>
+                  <td className="p-4 text-center font-semibold">{dish.sold}</td>
+                  <td className="p-4 text-center">{dish.waste}</td>
+                  <td className="p-4 text-center">{dish.discrepancy > 0 ? <span className="text-xs font-bold text-amber-700">Revisión requerida</span> : low ? <span className="text-xs font-bold text-red-700">Stock bajo</span> : <span className="text-xs font-semibold text-emerald-700">OK</span>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      <form onSubmit={submitMovement} className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 space-y-3">
+        <div><h3 className="font-bold text-[#3D0808]">Registrar movimiento</h3><p className="text-xs text-stone-500 mt-1">Cada ajuste y merma requiere una observación y queda en el historial.</p></div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+          <label className="text-xs font-semibold text-stone-700">Plato<select value={dishId} onChange={event => setDishId(event.target.value)} className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm">{catalog.map(dish => <option key={dish.id} value={dish.id}>{dish.name}</option>)}</select></label>
+          <label className="text-xs font-semibold text-stone-700">Tipo<select value={type} onChange={event => setType(event.target.value)} className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"><option>Ajuste manual</option><option>Merma</option></select></label>
+          {type === 'Ajuste manual' && <label className="text-xs font-semibold text-stone-700">Movimiento<select value={direction} onChange={event => setDirection(event.target.value)} className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"><option value="entrada">Aumentar preparadas</option><option value="salida">Disminuir preparadas</option></select></label>}
+          <label className="text-xs font-semibold text-stone-700">Porciones<input type="number" min="1" step="1" required value={quantity} onChange={event => setQuantity(event.target.value)} className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm" /></label>
+        </div>
+        <div className="flex flex-col sm:flex-row gap-3">
+          <input required value={reason} onChange={event => setReason(event.target.value)} placeholder="Observación obligatoria" className="flex-1 rounded-xl border border-stone-300 px-3 py-2 text-sm" />
+          <button type="submit" className="px-4 py-2 rounded-xl bg-[#4E0D0D] text-[#E5C787] text-xs font-bold">Guardar movimiento</button>
+        </div>
+        {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+      </form>
+
+      <section className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 space-y-3">
+        <div><h3 className="font-bold text-[#3D0808]">Historial de movimientos</h3><p className="text-xs text-stone-500">Últimos {latestMovements.length} movimientos registrados</p></div>
+        {latestMovements.length === 0 ? <p className="text-sm text-stone-500">Todavía no hay movimientos.</p> : <div className="divide-y divide-stone-100">{latestMovements.map(movement => {
+          const dish = catalog.find(item => item.id === movement.dishId);
+          return <div key={movement.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs"><div><strong className="text-[#3D0808]">{movement.type}</strong> · {dish?.name || 'Plato eliminado'} · {movement.quantity} porciones{movement.referenceId && ` · ${movement.referenceId}`}</div><div className="text-stone-500">{new Date(movement.at).toLocaleString('es-CO')} · {movement.reason}</div></div>;
+        })}</div>}
+      </section>
     </div>
   );
 }
@@ -2505,8 +2685,8 @@ function AdminExports({ activeMenu, catalog, settings, exportHistory, setExportH
 
   const menuDishes = useMemo(() => {
     if (!activeMenu) return [];
-    return activeMenu.dishIds.map(id => catalog.find(d => d.id === id)).filter(Boolean);
-  }, [activeMenu, catalog]);
+    return (activeMenu.publishedSnapshot || activeMenu.items || []).filter(item => item.active && item.menuAvailable);
+  }, [activeMenu]);
 
   // Draw gourmet composition on HTML5 Canvas
   useEffect(() => {

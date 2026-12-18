@@ -16,7 +16,7 @@ npm run dev
 
 Vite mostrará la URL local (normalmente `http://localhost:5173`). Para generar la compilación de producción ejecuta `npm run build`; para previsualizarla localmente, `npm run preview`.
 
-Para validar los filtros y las exportaciones PDF/Excel ejecuta `npm test`.
+Para validar filtros, exportaciones y reglas de inventario/pedidos/menús ejecuta `npm test`.
 
 ## Dependencias principales
 
@@ -41,5 +41,9 @@ Las dependencias están fijadas a versiones exactas y `package-lock.json` debe m
 - Los reportes separan los pedidos de demostración de los pedidos creados en este navegador. Solo los pedidos `Entregado` cuentan como ingresos; costos, gastos y utilidad aparecen únicamente cuando existen datos completos.
 - Las exportaciones PDF y Excel usan los filtros activos de periodo y origen de datos. El JSON se conserva como alternativa técnica.
 - No existe una fuente contable de costos/gastos en el mockup; por ello no se inventan valores ni utilidad.
-- `npm audit` queda limpio tras fijar `minimatch` transitivo en 11.0.15 mediante una resolución compatible con la cadena de ExcelJS Community.
-- La hoja de cálculo Excel se carga bajo demanda; Vite aún advierte sobre el tamaño de los chunks de JavaScript. La revisión visual manual quedó pendiente en este entorno porque el navegador y las solicitudes HTTP no pudieron alcanzar el servidor local.
+- Inventario, pedidos y menús usan un esquema agregado `ata_workflow_v2` en `localStorage`. Los datos `v1` se migran al primer inicio sin borrar sus claves antiguas; los saldos previos se conservan como apertura, incluso cuando tienen diferencias.
+- Las reservas se derivan de pedidos activos. Una entrega actualiza cantidades vendidas una sola vez; cancelaciones y ajustes quedan en el historial de movimientos. Las correcciones de pedidos entregados exigen un motivo.
+- Los menús publicados guardan una instantánea por versión. Editar un publicado crea un borrador de una versión nueva; editar uno pendiente de autorización invalida la solicitud para volver a requerir autorización.
+- Las pruebas cubren 16 reglas de flujo y 7 de reportes/exportaciones (`npm test`: 23 aprobadas).
+- `npm audit` no pudo consultar el registro npm en la última ejecución por un error DNS (`ENOTFOUND registry.npmjs.org`); no se pudo confirmar el estado actual de avisos.
+- El build termina correctamente, aunque Vite advierte que algunos chunks superan 500 kB minificados. La verificación visual se realizó en escritorio para portada y menú público; no se generó una captura de móvil ni se verificó visualmente todo el flujo administrativo.
