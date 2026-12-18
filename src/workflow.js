@@ -25,6 +25,56 @@ function menuEvent(menu, type, at = new Date().toISOString(), details = {}) {
   return { ...menu, history: [...(menu.history || []), { type, at, ...details }] };
 }
 
+function normalizeAuthorizationRequests(menu, now = new Date().toISOString()) {
+  let authorizationRequests = Array.isArray(menu.authorizationRequests) ? menu.authorizationRequests.slice() : [];
+  let history = menu.history || [];
+  const status = menu.status;
+  let changed = !Array.isArray(menu.authorizationRequests) || !Array.isArray(menu.history);
+
+  // Records created before request history existed still have requestedAt and a pending state.
+  // Reconstruct a deterministic request once; never reactivate a resolved request.
+  if (status === 'Pendiente de autorización' && authorizationRequests.length === 0) {
+    const requestedAt = menu.requestedAt || menu.updatedAt || menu.createdAt || now;
+    const requestId = `request-${encodeURIComponent(menu.id)}-v${Number(menu.version) || 1}-${String(requestedAt).replace(/[^\w-]/g, '')}`;
+    authorizationRequests = [{ id: requestId, status: MENU_REQUEST_PENDING, requestedAt, migrated: true }];
+    changed = true;
+    if (!history.some((entry) => entry.type === 'Solicitud pendiente reconstruida' && entry.requestId === requestId)) {
+      history = [...history, { type: 'Solicitud pendiente reconstruida', at: now, requestId }];
+    }
+  }
+
+  const pendingIndexes = authorizationRequests.reduce((indexes, request, index) => request.status === MENU_REQUEST_PENDING ? [...indexes, index] : indexes, []);
+  if (pendingIndexes.length > 1) {
+    const keepIndex = pendingIndexes.at(-1);
+    authorizationRequests = authorizationRequests.map((request, index) => pendingIndexes.includes(index) && index !== keepIndex
+      ? { ...request, status: 'Reemplazada', replacedAt: now, reason: 'Solicitud duplicada consolidada durante migración.' }
+      : request);
+    changed = true;
+  }
+  return changed ? { ...menu, authorizationRequests, history } : menu;
+}
+
+export function reconcileLegacyMenuAuthorizationRequests(workflow) {
+  const menus = workflow.menus.map((menu) => normalizeAuthorizationRequests(menu));
+  let changed = menus.some((menu, index) => menu !== workflow.menus[index]);
+  for (const date of new Set(menus.map((menu) => menu.date).filter(Boolean))) {
+    const pending = menus.filter((menu) => menu.date === date && menu.status === 'Pendiente de autorización')
+      .sort((a, b) => Number(b.version || 1) - Number(a.version || 1));
+    if (pending.length < 2) continue;
+    const [current, ...replaced] = pending;
+    const now = new Date().toISOString();
+    for (const old of replaced) {
+      const requests = old.authorizationRequests.map((request) => request.status === MENU_REQUEST_PENDING
+        ? { ...request, status: 'Reemplazada', replacedAt: now, replacedBy: current.id, reason: 'Existe una versión pendiente más reciente para esta fecha.' }
+        : request);
+      const updated = menuEvent({ ...old, status: 'Reemplazado', replacedBy: current.id, authorizationRequests: requests }, 'Solicitud duplicada consolidada durante migración', now, { replacedBy: current.id });
+      menus[menus.findIndex((menu) => menu.id === old.id)] = updated;
+    }
+    changed = true;
+  }
+  return changed ? { ...workflow, menus } : workflow;
+}
+
 const sumItemsByDish = (items = []) => items.reduce((map, item) => {
   map.set(item.dishId, (map.get(item.dishId) || 0) + asQuantity(item.qty));
   return map;
@@ -147,6 +197,7 @@ export function migrateWorkflow({ catalog = [], menus = [], orders = [], invento
     history: Array.isArray(menu.history) ? menu.history : [],
     authorizationRequests: Array.isArray(menu.authorizationRequests) ? menu.authorizationRequests : []
   }));
+  normalizedMenus = reconcileLegacyMenuAuthorizationRequests({ menus: normalizedMenus }).menus;
   for (const date of new Set(normalizedMenus.map((menu) => menu.date).filter(Boolean))) {
     const dated = normalizedMenus.filter((menu) => menu.date === date);
     const latest = (rows) => rows.slice().sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1) || String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0];

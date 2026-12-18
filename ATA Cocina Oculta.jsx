@@ -12,7 +12,7 @@ import {
   CartesianGrid, AreaChart, Area, PieChart, Pie, Cell
 } from 'recharts';
 import { buildReportData, exportReportExcel, exportReportPdf, formatPeriodLabel, getPeriodBounds, isDemoOrder } from './src/reporting.js';
-import { activateScheduledMenus, adjustDailyInventory, calculateInventory, cancelDeliveredOrder, cancelMenuSchedule, changeOrderStatus, createOrder, deleteMenuVersion, editOrder, getActiveMenu, getApprovedMenuForDate, getBogotaISODate, getInventoryMenuDishes, getMenuDeleteBlockReason, getPublicMenuDishes, migrateWorkflow, publishMenu, rejectMenuAuthorization, requestMenuAuthorization, retirePublishedMenu, saveDish, saveMenuDraft, selectCatalog } from './src/workflow.js';
+import { activateScheduledMenus, adjustDailyInventory, calculateInventory, cancelDeliveredOrder, cancelMenuSchedule, changeOrderStatus, createOrder, deleteMenuVersion, editOrder, getActiveMenu, getApprovedMenuForDate, getBogotaISODate, getInventoryMenuDishes, getMenuDeleteBlockReason, getPublicMenuDishes, migrateWorkflow, publishMenu, reconcileLegacyMenuAuthorizationRequests, rejectMenuAuthorization, requestMenuAuthorization, retirePublishedMenu, saveDish, saveMenuDraft, selectCatalog } from './src/workflow.js';
 
 // --- STORAGE KEYS ---
 const STORAGE_KEYS = {
@@ -285,7 +285,7 @@ const loadWorkflow = () => {
     const stored = localStorage.getItem(STORAGE_KEYS.WORKFLOW);
     if (stored) {
       const parsed = JSON.parse(stored);
-      if (parsed?.schemaVersion === 3 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus) && parsed.inventoryDays) return activateScheduledMenus(parsed);
+      if (parsed?.schemaVersion === 3 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus) && parsed.inventoryDays) return activateScheduledMenus(reconcileLegacyMenuAuthorizationRequests(parsed));
       if (parsed?.schemaVersion === 2 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus)) return activateScheduledMenus(migrateWorkflow(parsed));
     }
   } catch (error) {
