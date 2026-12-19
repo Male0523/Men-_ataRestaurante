@@ -341,6 +341,41 @@ export function selectCatalog(workflow, date = getDefaultInventoryDate(workflow)
   return workflow.catalog.map((dish) => ({ ...dish, ...(calculateInventory(workflow, dish.id, date) || { prepared: 0, available: 0, reserved: 0, sold: 0, waste: 0 }) }));
 }
 
+export function calculateInventoryTotals(balances) {
+  return balances.reduce((sum, row) => {
+    const balance = row.balance || row;
+    return {
+      prepared: sum.prepared + balance.prepared,
+      available: sum.available + balance.available,
+      reserved: sum.reserved + balance.reserved,
+      sold: sum.sold + balance.sold,
+      waste: sum.waste + balance.waste,
+      discrepancy: sum.discrepancy + balance.discrepancy
+    };
+  }, { prepared: 0, available: 0, reserved: 0, sold: 0, waste: 0, discrepancy: 0 });
+}
+
+export function selectWasteHistory(workflow, date) {
+  const day = workflow.inventoryDays?.[date];
+  const inherited = Object.entries(day?.opening || {}).flatMap(([dishId, opening]) => {
+    const quantity = Number(opening.waste) || 0;
+    if (quantity <= 0) return [];
+    return [{
+      id: `inherited-waste:${date}:${dishId}`,
+      date: null,
+      dishId,
+      quantity,
+      reason: null,
+      type: 'Saldo inicial heredado · demostración',
+      source: 'opening'
+    }];
+  });
+  const recorded = (workflow.inventoryMovements || [])
+    .filter((item) => item.type === 'Merma' && item.inventoryDate === date)
+    .map((item) => ({ ...item, date: item.inventoryDate, type: 'Merma registrada manualmente' }));
+  return [...inherited, ...recorded].sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')));
+}
+
 function movement(type, dishId, quantity, referenceId, reason, extra = {}) {
   return {
     id: makeId('MOV'), at: new Date().toISOString(), dishId, type,
@@ -471,15 +506,24 @@ export function adjustInventory(workflow, dishId, delta, reason) {
   return adjustDailyInventory(workflow, date, dishId, 'prepared', balance.prepared + quantity, reason);
 }
 
-export function recordWaste(workflow, dishId, quantity, reason) {
-  const qty = asQuantity(quantity, 'cantidad de merma');
-  if (qty < 1) throw new Error('La merma debe ser mayor que cero.');
+export function recordWaste(workflow, dishId, quantity, reason, date = getDefaultInventoryDate(workflow), idempotencyKey = null) {
+  const rawQuantity = typeof quantity === 'string' ? quantity.trim() : quantity;
+  const numericQuantity = Number(rawQuantity);
+  if ((typeof rawQuantity === 'string' && !/^\d+$/.test(rawQuantity)) || typeof rawQuantity === 'boolean' || !Number.isSafeInteger(numericQuantity) || numericQuantity < 1) throw new Error('La cantidad de merma debe ser un entero positivo.');
+  const qty = asQuantity(numericQuantity, 'cantidad de merma');
   if (!reason?.trim()) throw new Error('La observación de la merma es obligatoria.');
-  const date = getDefaultInventoryDate(workflow);
+  if (!date) throw new Error('Selecciona una fecha de inventario válida.');
+  const dedupeKey = idempotencyKey ? `merma:${idempotencyKey}` : null;
+  const duplicate = dedupeKey && (workflow.inventoryMovements || []).find((item) => item.dedupeKey === dedupeKey);
+  if (duplicate) {
+    const sameOperation = duplicate.dishId === dishId && duplicate.inventoryDate === date && duplicate.quantity === qty && duplicate.reason === reason.trim();
+    if (!sameOperation) throw new Error('La clave de registro ya fue utilizada para otro movimiento.');
+    return workflow;
+  }
   const balance = calculateInventory(workflow, dishId, date);
   if (!balance || balance.available < qty) throw new Error('La merma supera las porciones disponibles.');
   const next = ensureInventoryDay(workflow, date);
-  return withMovements(next, [movement('Merma', dishId, qty, null, reason.trim(), { inventoryDate: date, deltaWaste: qty, source: 'manual' })]);
+  return withMovements(next, [movement('Merma', dishId, qty, null, reason.trim(), { inventoryDate: date, deltaWaste: qty, source: 'manual', ...(dedupeKey ? { dedupeKey } : {}) })]);
 }
 
 export function adjustDailyInventory(workflow, date, dishId, field, value, reason = '') {

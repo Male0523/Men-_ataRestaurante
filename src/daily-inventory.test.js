@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {
   adjustDailyInventory, calculateInventory, cancelDeliveredOrder, changeOrderStatus,
   createOrder, editOrder, getApprovedMenuForDate, getInventoryMenuDishes, migrateWorkflow,
-  publishMenu, requestMenuAuthorization, saveMenuDraft
+  getBogotaISODate, publishMenu, recordWaste, requestMenuAuthorization, saveMenuDraft
 } from './workflow.js';
 import { buildReportData } from './reporting.js';
 
-const TODAY = '2026-12-18';
-const TOMORROW = '2026-12-19';
+const TODAY = getBogotaISODate();
+const TOMORROW = new Date(Date.parse(`${TODAY}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+const AFTER_TOMORROW = new Date(Date.parse(`${TOMORROW}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+const IN_THREE_DAYS = new Date(Date.parse(`${AFTER_TOMORROW}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 
 function fixture() {
   const catalog = [
@@ -19,8 +21,8 @@ function fixture() {
   const menus = [
     { id: 'menu-today', title: 'Menú autorizado', date: TODAY, version: 1, status: 'Publicado', authorized: true, publishedAt: '2026-12-18T08:00:00.000Z', dishIds: ['dish-a', 'dish-b'] },
     { id: 'menu-next', title: 'Menú siguiente', date: TOMORROW, version: 1, status: 'Publicado', authorized: true, publishedAt: '2026-12-18T09:00:00.000Z', dishIds: ['dish-b'] },
-    { id: 'menu-draft', title: 'Borrador', date: '2026-12-20', version: 1, status: 'Borrador', authorized: false, dishIds: ['dish-c'] },
-    { id: 'menu-pending', title: 'Pendiente', date: '2026-12-21', version: 1, status: 'Pendiente de autorización', authorized: false, dishIds: ['dish-c'] }
+    { id: 'menu-draft', title: 'Borrador', date: AFTER_TOMORROW, version: 1, status: 'Borrador', authorized: false, dishIds: ['dish-c'] },
+    { id: 'menu-pending', title: 'Pendiente', date: IN_THREE_DAYS, version: 1, status: 'Pendiente de autorización', authorized: false, dishIds: ['dish-c'] }
   ];
   return migrateWorkflow({ catalog, menus, orders: [] });
 }
@@ -37,12 +39,21 @@ test('cada fecha conserva su propio inventario', () => {
   assert.equal(calculateInventory(tomorrow, 'dish-b', TODAY).prepared, 5);
 });
 
+test('el registro de merma usa la fecha seleccionada y no la fecha predeterminada', () => {
+  const state = adjustDailyInventory(fixture(), TOMORROW, 'dish-b', 'prepared', 5);
+  const next = recordWaste(state, 'dish-b', 1, 'Preparación derramada', TOMORROW, 'future-waste-1');
+  assert.equal(calculateInventory(next, 'dish-b', TOMORROW).waste, 1);
+  assert.equal(calculateInventory(next, 'dish-b', TOMORROW).available, 4);
+  assert.equal(calculateInventory(next, 'dish-b', TODAY).waste, 0);
+  assert.equal(next.inventoryMovements.at(-1).inventoryDate, TOMORROW);
+});
+
 test('solo carga platos del menú autorizado para esa fecha', () => {
   const state = fixture();
   assert.deepEqual(getInventoryMenuDishes(state, TODAY).map((dish) => dish.id), ['dish-a', 'dish-b']);
   assert.deepEqual(getInventoryMenuDishes(state, TOMORROW).map((dish) => dish.id), ['dish-b']);
-  assert.equal(getApprovedMenuForDate(state, '2026-12-20'), null);
-  assert.throws(() => adjustDailyInventory(state, '2026-12-20', 'dish-c', 'prepared', 5), /No existe un menú aprobado/);
+  assert.equal(getApprovedMenuForDate(state, AFTER_TOMORROW), null);
+  assert.throws(() => adjustDailyInventory(state, AFTER_TOMORROW, 'dish-c', 'prepared', 5), /No existe un menú aprobado/);
 });
 
 test('preparados acepta enteros no negativos y rechaza decimales y negativos', () => {

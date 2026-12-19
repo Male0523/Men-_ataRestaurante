@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  adjustInventory, calculateInventory, changeOrderStatus, createOrder, editOrder,
+  adjustInventory, calculateInventory, calculateInventoryTotals, changeOrderStatus, createOrder, editOrder,
   getActiveMenu, getBogotaISODate, getPublicMenuDishes, migrateWorkflow, publishMenu, recordWaste,
-  requestMenuAuthorization, saveMenuDraft, selectCatalog
+  requestMenuAuthorization, saveMenuDraft, selectCatalog, selectWasteHistory
 } from './workflow.js';
 import { buildReportData } from './reporting.js';
 
@@ -93,6 +93,94 @@ test('ajustes y mermas no permiten existencias negativas y dejan trazabilidad', 
   assert.deepEqual(withWaste.inventoryMovements.slice(-2).map(({ type }) => type), ['Ajuste de preparados', 'Merma']);
 });
 
+test('la merma heredada del saldo inicial de demostración se conserva y aparece en el historial', () => {
+  const legacy = migrateWorkflow({
+    catalog: [{ id: 'dish-waste', name: 'Risotto', price: 23000, active: true, prepared: 25, reserved: 2, sold: 6, waste: 1 }],
+    menus: [{ id: 'menu-waste', title: 'Menú demo', date: TODAY, version: 1, status: 'Publicado', authorized: true, dishIds: ['dish-waste'] }],
+    orders: []
+  });
+  const balance = calculateInventory(legacy, 'dish-waste', TODAY);
+  assert.deepEqual({ prepared: balance.prepared, available: balance.available, reserved: balance.reserved, sold: balance.sold, waste: balance.waste }, { prepared: 25, available: 16, reserved: 2, sold: 6, waste: 1 });
+  const history = selectWasteHistory(legacy, TODAY);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].type, 'Saldo inicial heredado · demostración');
+  assert.equal(history[0].date, null);
+  assert.equal(history[0].reason, null);
+  const reloaded = JSON.parse(JSON.stringify(legacy));
+  assert.equal(calculateInventory(reloaded, 'dish-waste', TODAY).waste, 1);
+  assert.equal(selectWasteHistory(reloaded, TODAY).length, 1);
+});
+
+test('un día sin pérdidas inicia en cero y no exige registrar una acción', () => {
+  const state = fixture();
+  assert.equal(calculateInventory(state, 'dish-1', TODAY).waste, 0);
+  assert.deepEqual(selectWasteHistory(state, TODAY), []);
+});
+
+test('el resumen de balances suma la merma del mismo inventario diario', () => {
+  const state = fixture();
+  const withWaste = recordWaste(state, 'dish-1', 2, 'Preparación dañada', TODAY, 'waste-total-1');
+  const totals = calculateInventoryTotals(selectCatalog(withWaste, TODAY).map((dish) => calculateInventory(withWaste, dish.id, TODAY)).filter(Boolean));
+  assert.deepEqual({ prepared: totals.prepared, available: totals.available, reserved: totals.reserved, sold: totals.sold, waste: totals.waste }, { prepared: 10, available: 8, reserved: 0, sold: 0, waste: 2 });
+  assert.equal(totals.prepared, totals.available + totals.reserved + totals.sold + totals.waste);
+});
+
+test('los totales de demostración reconcilian las seis filas con la merma heredada', () => {
+  const rows = [
+    { prepared: 35, available: 24, reserved: 4, sold: 7, waste: 0, discrepancy: 0 },
+    { prepared: 30, available: 18, reserved: 3, sold: 9, waste: 0, discrepancy: 0 },
+    { prepared: 25, available: 16, reserved: 2, sold: 6, waste: 1, discrepancy: 0 },
+    { prepared: 20, available: 14, reserved: 1, sold: 5, waste: 0, discrepancy: 0 },
+    { prepared: 15, available: 4, reserved: 2, sold: 9, waste: 0, discrepancy: 0 },
+    { prepared: 40, available: 28, reserved: 3, sold: 9, waste: 0, discrepancy: 0 }
+  ];
+  const totals = calculateInventoryTotals(rows);
+  assert.deepEqual({ prepared: totals.prepared, available: totals.available, reserved: totals.reserved, sold: totals.sold, waste: totals.waste }, { prepared: 165, available: 104, reserved: 15, sold: 45, waste: 1 });
+  assert.equal(totals.prepared, totals.available + totals.reserved + totals.sold + totals.waste);
+});
+
+test('registro de pérdida conserva fecha, plato, cantidad y observación sin duplicar reintentos', () => {
+  const state = fixture();
+  const beforeMenus = structuredClone(state.menus);
+  const first = recordWaste(state, 'dish-1', '2', 'Se quemó antes del servicio', TODAY, 'waste-operation-1');
+  const replayed = recordWaste(first, 'dish-1', '2', 'Se quemó antes del servicio', TODAY, 'waste-operation-1');
+  const movement = first.inventoryMovements.at(-1);
+  assert.equal(first.inventoryMovements.filter((item) => item.dedupeKey === 'merma:waste-operation-1').length, 1);
+  assert.equal(movement.inventoryDate, TODAY);
+  assert.equal(movement.dishId, 'dish-1');
+  assert.equal(movement.quantity, 2);
+  assert.equal(movement.reason, 'Se quemó antes del servicio');
+  assert.equal(calculateInventory(first, 'dish-1', TODAY).available, 8);
+  assert.equal(calculateInventory(first, 'dish-1', TODAY).waste, 2);
+  assert.strictEqual(replayed, first);
+  assert.deepEqual(first.menus, beforeMenus);
+  assert.deepEqual(first.orders, state.orders);
+  assert.deepEqual(selectWasteHistory(first, TODAY).map(({ type, date, quantity, reason }) => ({ type, date, quantity, reason })), [{ type: 'Merma registrada manualmente', date: TODAY, quantity: 2, reason: 'Se quemó antes del servicio' }]);
+});
+
+test('historial separa merma heredada sin fecha de un movimiento manual fechado', () => {
+  const legacy = migrateWorkflow({
+    catalog: [{ id: 'dish-waste', name: 'Risotto', price: 23000, active: true, prepared: 25, reserved: 0, sold: 0, waste: 1 }],
+    menus: [{ id: 'menu-waste', title: 'Menú demo', date: TODAY, version: 1, status: 'Publicado', authorized: true, dishIds: ['dish-waste'] }],
+    orders: []
+  });
+  const state = recordWaste(legacy, 'dish-waste', 1, 'Se derramó durante el servicio', TODAY, 'waste-mixed-1');
+  const history = selectWasteHistory(state, TODAY);
+  assert.equal(history.length, 2);
+  assert.deepEqual(history.map(({ type, date }) => ({ type, date })), [
+    { type: 'Saldo inicial heredado · demostración', date: null },
+    { type: 'Merma registrada manualmente', date: TODAY }
+  ]);
+  assert.equal(calculateInventory(state, 'dish-waste', TODAY).waste, 2);
+});
+
+test('registro de merma exige observación y rechaza cantidad inválida o superior a disponibles', () => {
+  const state = fixture();
+  for (const qty of [0, -1, 1.5, '1.0', '1.5']) assert.throws(() => recordWaste(state, 'dish-1', qty, 'Motivo', TODAY), /entero positivo/);
+  assert.throws(() => recordWaste(state, 'dish-1', 1, '   ', TODAY), /observación/);
+  assert.throws(() => recordWaste(state, 'dish-1', 11, 'Motivo', TODAY), /supera/);
+});
+
 test('los snapshots y el historial conservan los datos anteriores del pedido', () => {
   const state = placed(2);
   const edited = editOrder(state, 'ORDER-1', { items: [{ dishId: 'dish-1', name: 'Pollo actualizado', price: 15000, qty: 1 }], notes: 'Sin ensalada' });
@@ -153,8 +241,8 @@ test('reportes siguen contando solo pedidos entregados sin duplicar ajustes', ()
   let state = placed(2);
   state = changeOrderStatus(state, 'ORDER-1', 'Confirmado');
   state = changeOrderStatus(state, 'ORDER-1', 'Entregado');
-  state = changeOrderStatus(createOrder(state, { ...order(1, 'ORDER-2'), date: '2026-12-18' }), 'ORDER-2', 'Cancelado');
-  const report = buildReportData(state.orders, { start: '2026-12-18', end: '2026-12-18' });
+  state = changeOrderStatus(createOrder(state, { ...order(1, 'ORDER-2'), date: TODAY }), 'ORDER-2', 'Cancelado');
+  const report = buildReportData(state.orders, { start: TODAY, end: TODAY });
   assert.equal(report.deliveredCount, 1);
   assert.equal(report.revenue, 24000);
   assert.equal(report.portionsSold, 2);
