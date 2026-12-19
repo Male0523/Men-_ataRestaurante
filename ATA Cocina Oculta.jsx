@@ -12,6 +12,7 @@ import {
   CartesianGrid, AreaChart, Area, PieChart, Pie, Cell
 } from 'recharts';
 import { buildReportData, exportReportExcel, exportReportPdf, formatPeriodLabel, getPeriodBounds, isDemoOrder } from './src/reporting.js';
+import { activateScheduledMenus, adjustDailyInventory, calculateInventory, calculateInventoryTotals, cancelDeliveredOrder, cancelMenuSchedule, changeOrderStatus, createOrder, deleteMenuVersion, editOrder, getActiveMenu, getApprovedMenuForDate, getBogotaISODate, getInventoryMenuDishes, getMenuDeleteBlockReason, getPublicMenuDishes, migrateWorkflow, publishMenu, reconcileLegacyMenuAuthorizationRequests, rejectMenuAuthorization, requestMenuAuthorization, recordWaste, retirePublishedMenu, saveDish, saveMenuDraft, selectCatalog, selectWasteHistory } from './src/workflow.js';
 
 // --- STORAGE KEYS ---
 const STORAGE_KEYS = {
@@ -20,7 +21,8 @@ const STORAGE_KEYS = {
   ORDERS: 'ata_orders_v1',
   EXPORTS: 'ata_exports_v1',
   SETTINGS: 'ata_settings_v1',
-  AUTH: 'ata_admin_auth_v1'
+  AUTH: 'ata_admin_auth_v1',
+  WORKFLOW: 'ata_workflow_v2'
 };
 
 // --- FORMATTERS ---
@@ -29,8 +31,7 @@ const formatCOP = (val) => {
 };
 
 const todayISO = () => {
-  const d = new Date();
-  return d.toISOString().split('T')[0];
+  return getBogotaISODate();
 };
 
 const formatDateReadable = (iso) => {
@@ -279,6 +280,24 @@ const loadState = (key, fallback) => {
   }
 };
 
+const loadWorkflow = () => {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEYS.WORKFLOW);
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      if (parsed?.schemaVersion === 3 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus) && parsed.inventoryDays) return activateScheduledMenus(reconcileLegacyMenuAuthorizationRequests(parsed));
+      if (parsed?.schemaVersion === 2 && Array.isArray(parsed.catalog) && Array.isArray(parsed.orders) && Array.isArray(parsed.menus)) return activateScheduledMenus(migrateWorkflow(parsed));
+    }
+  } catch (error) {
+    console.error('No fue posible leer el flujo guardado de inventario y pedidos:', error);
+  }
+    return activateScheduledMenus(migrateWorkflow({
+    catalog: loadState(STORAGE_KEYS.CATALOG, DEFAULT_CATALOG),
+    menus: loadState(STORAGE_KEYS.MENUS, DEFAULT_MENUS),
+    orders: loadState(STORAGE_KEYS.ORDERS, DEFAULT_ORDERS)
+    }));
+};
+
 // --- BOTANICAL DECOR SVG ---
 const GoldLeafDivider = ({ className = '' }) => (
   <div className={`flex items-center justify-center gap-3 ${className}`}>
@@ -293,6 +312,7 @@ const StatusBadge = ({ status }) => {
     'Publicado': 'bg-emerald-100 text-emerald-800 border-emerald-200',
     'Programado': 'bg-blue-100 text-blue-800 border-blue-200',
     'Borrador': 'bg-amber-100 text-amber-800 border-amber-200',
+    'Pendiente de autorización': 'bg-violet-100 text-violet-800 border-violet-200',
     'Finalizado': 'bg-stone-200 text-stone-700 border-stone-300',
     'Entregado': 'bg-emerald-100 text-emerald-800 border-emerald-200',
     'Confirmado': 'bg-blue-100 text-blue-800 border-blue-200',
@@ -325,18 +345,42 @@ export default function App() {
 
   // Persisted State
   const [settings, setSettings] = useState(() => loadState(STORAGE_KEYS.SETTINGS, DEFAULT_SETTINGS));
-  const [catalog, setCatalog] = useState(() => loadState(STORAGE_KEYS.CATALOG, DEFAULT_CATALOG));
-  const [menus, setMenus] = useState(() => loadState(STORAGE_KEYS.MENUS, DEFAULT_MENUS));
-  const [orders, setOrders] = useState(() => loadState(STORAGE_KEYS.ORDERS, DEFAULT_ORDERS));
+  const [workflow, setWorkflow] = useState(loadWorkflow);
+  const workflowRef = useRef(workflow);
+  workflowRef.current = workflow;
+  const catalog = useMemo(() => selectCatalog(workflow), [workflow]);
+  const menus = workflow.menus;
+  const orders = workflow.orders;
   const [exportHistory, setExportHistory] = useState(() => loadState(STORAGE_KEYS.EXPORTS, DEFAULT_EXPORTS));
   const [isAdminAuth, setIsAdminAuth] = useState(() => loadState(STORAGE_KEYS.AUTH, false));
 
   useEffect(() => { localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings)); }, [settings]);
-  useEffect(() => { localStorage.setItem(STORAGE_KEYS.CATALOG, JSON.stringify(catalog)); }, [catalog]);
-  useEffect(() => { localStorage.setItem(STORAGE_KEYS.MENUS, JSON.stringify(menus)); }, [menus]);
-  useEffect(() => { localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(orders)); }, [orders]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.WORKFLOW, JSON.stringify(workflow));
+    } catch (error) {
+      console.error('No fue posible guardar inventario, pedidos y menús:', error);
+    }
+  }, [workflow]);
   useEffect(() => { localStorage.setItem(STORAGE_KEYS.EXPORTS, JSON.stringify(exportHistory)); }, [exportHistory]);
   useEffect(() => { localStorage.setItem(STORAGE_KEYS.AUTH, JSON.stringify(isAdminAuth)); }, [isAdminAuth]);
+
+  useEffect(() => {
+    const syncWorkflow = (event) => {
+      if (event.key !== STORAGE_KEYS.WORKFLOW || !event.newValue) return;
+      try {
+        const next = JSON.parse(event.newValue);
+        if (next?.schemaVersion === 3) {
+          workflowRef.current = next;
+          setWorkflow(next);
+        }
+      } catch (error) {
+        console.error('No fue posible sincronizar cambios de otra pestaña:', error);
+      }
+    };
+    window.addEventListener('storage', syncWorkflow);
+    return () => window.removeEventListener('storage', syncWorkflow);
+  }, []);
 
   // Navigation State
   // views: 'home' | 'menu' | 'login' | 'admin'
@@ -352,6 +396,41 @@ export default function App() {
     setTimeout(() => setToast(null), 3500);
   };
 
+  const commitWorkflow = (transition, successMessage = '') => {
+    try {
+      let latest = workflowRef.current;
+      const saved = localStorage.getItem(STORAGE_KEYS.WORKFLOW);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.schemaVersion === 3) latest = parsed;
+      }
+      const next = transition(latest);
+      if (next === latest) return true;
+      localStorage.setItem(STORAGE_KEYS.WORKFLOW, JSON.stringify(next));
+      workflowRef.current = next;
+      setWorkflow(next);
+      if (successMessage) showToast(successMessage);
+      return true;
+    } catch (error) {
+      console.error('No se pudo guardar la operación del pedido o inventario:', error);
+      showToast(error.message || 'No se pudo guardar el cambio. Intenta nuevamente.', 'error');
+      return false;
+    }
+  };
+
+  useEffect(() => {
+    const refreshSchedule = () => commitWorkflow((current) => activateScheduledMenus(current));
+    refreshSchedule();
+    const interval = window.setInterval(refreshSchedule, 60_000);
+    window.addEventListener('focus', refreshSchedule);
+    document.addEventListener('visibilitychange', refreshSchedule);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refreshSchedule);
+      document.removeEventListener('visibilitychange', refreshSchedule);
+    };
+  }, []);
+
   // Cart State (Customer)
   const [cart, setCart] = useState([]);
   const [cartOpen, setCartOpen] = useState(false);
@@ -363,25 +442,26 @@ export default function App() {
 
   // Active Published & Authorized Menu
   const activeMenu = useMemo(() => {
-    return menus.find(m => m.status === 'Publicado' && m.authorized) || null;
-  }, [menus]);
+    return getActiveMenu(workflow);
+  }, [workflow]);
 
   const activeMenuDishes = useMemo(() => {
-    if (!activeMenu) return [];
-    return activeMenu.dishIds
-      .map(id => catalog.find(d => d.id === id))
-      .filter(Boolean)
-      .filter(d => d.active);
-  }, [activeMenu, catalog]);
+    return getPublicMenuDishes(workflow);
+  }, [workflow]);
 
   // Cart helpers
   const addToCart = (dish, qty = 1, notes = '') => {
+    const available = Math.max(0, Number(calculateInventory(workflowRef.current, dish.id)?.available) || 0);
+    if (available < 1) {
+      showToast(`${dish.name} ya no tiene porciones disponibles.`, 'error');
+      return;
+    }
     setCart(prev => {
       const existing = prev.find(i => i.dishId === dish.id);
       if (existing) {
         return prev.map(i =>
           i.dishId === dish.id
-            ? { ...i, qty: Math.min(dish.available || 20, i.qty + qty), notes: notes || i.notes }
+            ? { ...i, qty: Math.min(available, i.qty + qty), notes: notes || i.notes }
             : i
         );
       }
@@ -389,7 +469,9 @@ export default function App() {
         dishId: dish.id,
         name: dish.name,
         price: dish.price,
-        qty,
+        unitPrice: dish.price,
+        subtotal: dish.price * Math.min(available, qty),
+        qty: Math.min(available, qty),
         notes,
         image: getDishImage(dish)
       }];
@@ -398,10 +480,12 @@ export default function App() {
   };
 
   const updateCartQty = (dishId, delta) => {
-    setCart(prev => prev
-      .map(i => i.dishId === dishId ? { ...i, qty: i.qty + delta } : i)
-      .filter(i => i.qty > 0)
-    );
+    const available = Math.max(0, Number(calculateInventory(workflowRef.current, dishId)?.available) || 0);
+    setCart(prev => prev.map((item) => {
+      if (item.dishId !== dishId) return item;
+      const qty = Math.max(0, Math.min(available, item.qty + delta));
+      return { ...item, qty, subtotal: qty * item.price };
+    }).filter((item) => item.qty > 0));
   };
 
   const removeFromCart = (dishId) => {
@@ -418,7 +502,11 @@ export default function App() {
       showToast('Por favor completa nombre, teléfono y dirección.', 'error');
       return;
     }
-    const orderId = `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
+    if (!cart.length) {
+      showToast('Agrega al menos un producto antes de registrar el pedido.', 'error');
+      return;
+    }
+    const orderId = `ORD-${crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`}`;
     const newOrder = {
       id: orderId,
       date: todayISO(),
@@ -429,11 +517,28 @@ export default function App() {
       notes: customerForm.notes.trim(),
       status: 'Pendiente de confirmación',
       isDemo: false,
-      items: cart.map(i => ({ dishId: i.dishId, name: i.name, price: i.price, qty: i.qty, notes: i.notes })),
-      total: cartTotal
+      menuId: activeMenu?.id || null,
+      menuVersion: activeMenu?.version || null,
+      items: cart.map(i => ({ dishId: i.dishId, name: i.name, price: i.price, unitPrice: i.price, qty: i.qty, subtotal: i.price * i.qty, notes: i.notes })),
+      total: cart.reduce((sum, item) => sum + item.price * item.qty, 0)
     };
 
-    setOrders(prev => [newOrder, ...prev]);
+    const saved = commitWorkflow((current) => {
+      const menu = getActiveMenu(current);
+      const publishedItems = (menu?.publishedSnapshot || menu?.items || []).filter((item) => item.active && item.menuAvailable);
+      const publishedById = new Map(publishedItems.map((item) => [item.dishId, item]));
+      if (!menu || cart.some((item) => !publishedById.has(item.dishId) || Number(publishedById.get(item.dishId).price) !== Number(item.price))) {
+        throw new Error('El menú cambió. Actualiza la página y revisa los precios antes de registrar el pedido.');
+      }
+      return createOrder(current, {
+        ...newOrder,
+        menuId: menu.id,
+        menuVersion: menu.version,
+        menuDateId: menu.menuDateId,
+        menuSnapshot: { id: menu.id, title: menu.title, version: menu.version, date: menu.date, menuDateId: menu.menuDateId }
+      });
+    });
+    if (!saved) return;
 
     const lines = [
       `Hola *${settings.businessName}*! Quiero realizar el siguiente pedido:`,
@@ -443,7 +548,7 @@ export default function App() {
       '*Platos:*',
       ...cart.map(i => `- ${i.qty}x ${i.name} (${formatCOP(i.price * i.qty)})${i.notes ? ` [Obs: ${i.notes}]` : ''}`),
       '',
-      `*Total: ${formatCOP(cartTotal)}*`,
+      `*Total: ${formatCOP(newOrder.total)}*`,
       '',
       '*Datos de entrega:*',
       `Nombre: ${newOrder.customerName}`,
@@ -459,38 +564,22 @@ export default function App() {
     showToast('Pedido registrado como pendiente de confirmación.');
   };
 
-  // Order status update (Admin) — updates Inventory!
+  const saveDishRecord = (dish, editingId, reason) => commitWorkflow((current) => saveDish(current, dish, editingId, reason), editingId ? 'Plato actualizado.' : 'Plato agregado al catálogo.');
+  const saveMenuRecord = (form, menuId) => commitWorkflow((current) => saveMenuDraft(current, form, menuId), 'Borrador de menú guardado.');
+  const requestMenuApproval = (menuId) => commitWorkflow((current) => requestMenuAuthorization(current, menuId), 'Solicitud de autorización registrada.');
+  const publishMenuVersion = (menuId) => commitWorkflow((current) => publishMenu(current, menuId), 'Menú autorizado y publicado.');
+  const rejectMenuRequest = (menuId, reason) => commitWorkflow((current) => rejectMenuAuthorization(current, menuId, reason), 'Solicitud rechazada con motivo registrado.');
+  const cancelMenuProgram = (menuId) => commitWorkflow((current) => cancelMenuSchedule(current, menuId), 'Programación cancelada; se conservó el historial.');
+  const withdrawMenuPublication = (menuId) => commitWorkflow((current) => retirePublishedMenu(current, menuId), 'Publicación retirada; se conservó el historial.');
+  const removeMenuVersion = (menuId) => commitWorkflow((current) => deleteMenuVersion(current, menuId), 'Menú eliminado.');
+  const saveOrderRecord = (orderId, changes, options) => commitWorkflow((current) => editOrder(current, orderId, changes, options), 'Pedido actualizado con trazabilidad.');
+  const cancelDeliveryRecord = (orderId, reason) => commitWorkflow((current) => cancelDeliveredOrder(current, orderId, reason), 'Cancelación excepcional registrada y entrega revertida.');
+  const saveDailyInventory = (date, dishId, field, value) => commitWorkflow((current) => adjustDailyInventory(current, date, dishId, field, value), 'Inventario del día actualizado.');
+  const saveWasteRecord = (date, dishId, quantity, reason, idempotencyKey) => commitWorkflow((current) => recordWaste(current, dishId, quantity, reason, date, idempotencyKey), 'Pérdida registrada; existencias e historial actualizados.');
+
+  // Order status and inventory are committed as one domain transaction.
   const updateOrderStatus = (orderId, newStatus) => {
-    const order = orders.find(o => o.id === orderId);
-    if (!order || order.status === newStatus) return;
-
-    const oldStatus = order.status;
-    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: newStatus } : o));
-
-    // Adjust inventory based on transition
-    setCatalog(prev => prev.map(dish => {
-      const item = order.items.find(i => i.dishId === dish.id);
-      if (!item) return dish;
-      const qty = item.qty;
-      let { available, reserved, sold } = dish;
-
-      if (oldStatus === 'Pendiente de confirmación' && newStatus === 'Confirmado') {
-        available = Math.max(0, available - qty);
-        reserved += qty;
-      } else if ((oldStatus === 'Confirmado' || oldStatus === 'En preparación') && newStatus === 'Entregado') {
-        reserved = Math.max(0, reserved - qty);
-        sold += qty;
-      } else if (oldStatus === 'Pendiente de confirmación' && newStatus === 'Entregado') {
-        available = Math.max(0, available - qty);
-        sold += qty;
-      } else if ((oldStatus === 'Confirmado' || oldStatus === 'En preparación') && newStatus === 'Cancelado') {
-        reserved = Math.max(0, reserved - qty);
-        available += qty;
-      }
-      return { ...dish, available, reserved, sold };
-    }));
-
-    showToast(`Pedido ${orderId} actualizado a "${newStatus}"`);
+    commitWorkflow((current) => changeOrderStatus(current, orderId, newStatus), `Pedido ${orderId} actualizado a "${newStatus}"`);
   };
 
   // Scroll helper
@@ -699,9 +788,15 @@ export default function App() {
             {adminTab === 'menus' && (
               <AdminMenus
                 menus={menus}
-                setMenus={setMenus}
                 catalog={catalog}
-                setCatalog={setCatalog}
+                saveMenu={saveMenuRecord}
+                requestApproval={requestMenuApproval}
+                publishMenu={publishMenuVersion}
+                rejectMenu={rejectMenuRequest}
+                cancelSchedule={cancelMenuProgram}
+                retireMenu={withdrawMenuPublication}
+                deleteMenu={removeMenuVersion}
+                getDeleteBlockReason={(menuId) => getMenuDeleteBlockReason(workflowRef.current, menuId)}
                 showToast={showToast}
                 setAdminTab={setAdminTab}
               />
@@ -709,7 +804,7 @@ export default function App() {
             {adminTab === 'catalogo' && (
               <AdminCatalog
                 catalog={catalog}
-                setCatalog={setCatalog}
+                saveDish={saveDishRecord}
                 showToast={showToast}
               />
             )}
@@ -718,13 +813,15 @@ export default function App() {
                 orders={orders}
                 catalog={catalog}
                 updateOrderStatus={updateOrderStatus}
+                saveOrder={saveOrderRecord}
+                cancelDelivery={cancelDeliveryRecord}
               />
             )}
             {adminTab === 'inventario' && (
               <AdminInventory
-                catalog={catalog}
-                setCatalog={setCatalog}
-                showToast={showToast}
+                workflow={workflow}
+                saveDailyInventory={saveDailyInventory}
+                saveWaste={saveWasteRecord}
               />
             )}
             {adminTab === 'reportes' && (
@@ -1383,7 +1480,7 @@ function PublicMenuView({ activeMenu, dishes, addToCart, cartCount, cartTotal, o
           </div>
           <p className="text-xs sm:text-sm text-[#2B1410]/75 mt-1 flex-1 leading-relaxed">{dish.description}</p>
           <p className={`text-xs font-semibold mt-2 ${soldOut ? 'text-red-600' : dish.available <= dish.minStock ? 'text-amber-700' : 'text-emerald-700'}`}>
-            {soldOut ? 'Agotado por hoy' : `${dish.available} porciones disponibles`}
+            {soldOut ? 'Agotado por hoy' : dish.available <= dish.minStock ? `Disponibilidad limitada · ${dish.available} porciones` : `${dish.available} porciones disponibles`}
           </p>
 
           <input
@@ -1692,61 +1789,56 @@ function KpiCard({ title, value, subtitle, accent, warn }) {
 // ==========================================
 // ADMIN MODULE 2: GESTIÓN DE MENÚS
 // ==========================================
-function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
+function AdminMenus({ menus, catalog, saveMenu, requestApproval, publishMenu, rejectMenu, cancelSchedule, retireMenu, deleteMenu, getDeleteBlockReason, showToast, setAdminTab }) {
+  const emptyForm = { title: '', date: todayISO(), notes: '', items: [] };
   const [creating, setCreating] = useState(false);
-  const [form, setForm] = useState({
-    title: '', date: todayISO(), notes: '', dishIds: [], status: 'Borrador'
-  });
+  const [editingId, setEditingId] = useState(null);
+  const [form, setForm] = useState(emptyForm);
+  const [confirmAction, setConfirmAction] = useState(null);
+  const [rejectTarget, setRejectTarget] = useState(null);
+  const [rejectReason, setRejectReason] = useState('');
 
-  const handleCreate = (e) => {
-    e.preventDefault();
-    if (!form.title.trim() || form.dishIds.length === 0) {
-      showToast('Agrega un título y selecciona al menos un plato.', 'error');
+  const startEdit = (menu) => {
+    setEditingId(menu.id);
+    setForm({ title: menu.title, date: menu.date, notes: menu.notes || '', items: structuredClone(menu.items || []) });
+    setCreating(true);
+  };
+
+  const handleSave = (event) => {
+    event.preventDefault();
+    if (!editingId && menus.some(menu => menu.date === form.date)) {
+      showToast('Ya existe un menú para esta fecha. Edita el menú existente.', 'error');
       return;
     }
-    const newMenu = {
-      id: `menu-${Date.now()}`,
-      title: form.title.trim(),
-      date: form.date,
-      version: 1,
-      status: form.status === 'Publicado' ? 'Borrador' : form.status,
-      authorized: false,
-      authorizedAt: null,
-      dishIds: form.dishIds,
-      notes: form.notes.trim()
-    };
-    setMenus(prev => [newMenu, ...prev]);
-    setCreating(false);
-    setForm({ title: '', date: todayISO(), notes: '', dishIds: [], status: 'Borrador' });
-    showToast('Menú creado como borrador. Autorízalo para publicarlo.');
+    if (saveMenu(form, editingId)) {
+      setCreating(false);
+      setEditingId(null);
+      setForm({ ...emptyForm, date: todayISO() });
+    }
   };
 
-  const authorizeAndPublish = (menuId) => {
-    setMenus(prev => prev.map(m => {
-      if (m.id === menuId) {
-        return {
-          ...m,
-          status: 'Publicado',
-          authorized: true,
-          authorizedAt: new Date().toISOString(),
-          version: m.authorized ? m.version + 1 : m.version
-        };
-      }
-      // Demote previously published menu to Finalizado
-      if (m.status === 'Publicado') {
-        return { ...m, status: 'Finalizado', authorized: false };
-      }
-      return m;
-    }));
-    showToast('¡Menú autorizado y publicado! Ya es visible para clientes y exportación PNG.');
+  const toggleDish = (dish) => {
+    setForm((previous) => {
+      const existing = previous.items.find((item) => item.dishId === dish.id);
+      return {
+        ...previous,
+        items: existing
+          ? previous.items.filter((item) => item.dishId !== dish.id)
+          : [...previous.items, { dishId: dish.id, name: dish.name, description: dish.description, price: dish.price, isSpecial: dish.isSpecial, active: dish.active, menuAvailable: true, image: getDishImage(dish), objectPosition: dish.objectPosition }]
+      };
+    });
   };
 
-  const toggleDish = (id) => {
-    setForm(prev => ({
-      ...prev,
-      dishIds: prev.dishIds.includes(id) ? prev.dishIds.filter(x => x !== id) : [...prev.dishIds, id]
-    }));
-  };
+  const updateItem = (dishId, field, value) => setForm((previous) => ({
+    ...previous,
+    items: previous.items.map((item) => item.dishId === dishId ? { ...item, [field]: value } : item)
+  }));
+
+  const groupedMenus = Object.values(menus.reduce((groups, menu) => {
+    const key = menu.menuDateId || menu.dateKey || `ata-menu:${menu.date}`;
+    (groups[key] ||= []).push(menu);
+    return groups;
+  }, {})).map(group => group.sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1)));
 
   return (
     <div className="space-y-6">
@@ -1757,7 +1849,11 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
           </p>
         </div>
         <button
-          onClick={() => setCreating(!creating)}
+          onClick={() => {
+            setCreating(!creating);
+            setEditingId(null);
+            setForm({ ...emptyForm, date: todayISO() });
+          }}
           className="px-4 py-2.5 rounded-xl bg-[#4E0D0D] text-[#E5C787] text-sm font-semibold flex items-center gap-2 hover:bg-[#3D0808]"
         >
           <Plus className="w-4 h-4" />
@@ -1766,8 +1862,8 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
       </div>
 
       {creating && (
-        <form onSubmit={handleCreate} className="bg-white rounded-2xl border border-stone-200 p-5 space-y-4 shadow-sm">
-          <h3 className="font-bold text-[#3D0808]">Crear nuevo menú</h3>
+        <form onSubmit={handleSave} className="bg-white rounded-2xl border border-stone-200 p-5 space-y-4 shadow-sm">
+          <h3 className="font-bold text-[#3D0808]">{editingId ? 'Editar menú — se guardará como nueva versión si ya fue publicado' : 'Crear nuevo menú'}</h3>
           <div className="grid sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-bold mb-1">Título del menú</label>
@@ -1784,30 +1880,33 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
               <input
                 type="date"
                 value={form.date}
+                disabled={Boolean(editingId)}
                 onChange={e => setForm({ ...form, date: e.target.value })}
-                className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm"
+                className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm disabled:bg-stone-100 disabled:text-stone-500"
               />
+              {editingId && <p className="mt-1 text-[11px] text-stone-500">La fecha define la identidad del menú y se conserva entre versiones.</p>}
             </div>
           </div>
           <div>
-            <label className="block text-xs font-bold mb-1">Notas (opcional)</label>
-            <input
+            <label className="block text-xs font-bold mb-1">Descripción del menú</label>
+            <textarea
               value={form.notes}
               onChange={e => setForm({ ...form, notes: e.target.value })}
-              placeholder="Ej: Incluye sopa del día"
-              className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm"
+              placeholder="Ej: Incluye sopa del día hasta agotar existencias"
+              rows={2}
+              className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm resize-y"
             />
           </div>
           <div>
-            <label className="block text-xs font-bold mb-2">Selecciona platos del catálogo ({form.dishIds.length})</label>
+            <label className="block text-xs font-bold mb-2">Platos del menú ({form.items.length})</label>
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
               {catalog.map(dish => {
-                const selected = form.dishIds.includes(dish.id);
+                const selected = form.items.some(item => item.dishId === dish.id);
                 return (
                   <button
                     key={dish.id}
                     type="button"
-                    onClick={() => toggleDish(dish.id)}
+                    onClick={() => toggleDish(dish)}
                     className={`flex items-center gap-2.5 p-2 rounded-xl border text-left transition ${
                       selected ? 'border-[#4E0D0D] bg-[#4E0D0D]/5' : 'border-stone-200 hover:bg-stone-50'
                     }`}
@@ -1823,6 +1922,26 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
               })}
             </div>
           </div>
+          {form.items.length > 0 && (
+            <div className="space-y-3">
+              {form.items.map(item => (
+                <div key={item.dishId} className="grid sm:grid-cols-[1fr_140px] gap-3 rounded-xl border border-stone-200 bg-[#FDF9F2] p-3">
+                  <label className="text-xs font-semibold text-stone-700">
+                    {item.name} · descripción publicada
+                    <textarea value={item.description} onChange={event => updateItem(item.dishId, 'description', event.target.value)} rows={2} className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 font-normal" />
+                  </label>
+                  <div className="space-y-2">
+                    <label className="block text-xs font-semibold text-stone-700">Precio COP
+                      <input type="number" min="0" step="100" value={item.price} onChange={event => updateItem(item.dishId, 'price', Number(event.target.value))} className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-sm" />
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold text-stone-700">
+                      <input type="checkbox" checked={item.menuAvailable} onChange={event => updateItem(item.dishId, 'menuAvailable', event.target.checked)} /> Disponible en este menú
+                    </label>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#4E0D0D] text-[#E5C787] text-sm font-semibold">
               Guardar borrador
@@ -1832,33 +1951,68 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
       )}
 
       <div className="grid gap-4">
-        {menus.map(menu => (
+        {groupedMenus.map(group => {
+          const live = group.find(menu => menu.status === 'Publicado');
+          const candidate = group.find(menu => ['Borrador', 'Pendiente de autorización', 'Rechazado', 'Aprobado y programado'].includes(menu.status));
+          return <section key={group[0].menuDateId || group[0].dateKey || group[0].date} className="overflow-hidden rounded-2xl border border-[#C9A461]/40 bg-[#F8F2E8]">
+          <header className="flex flex-col gap-1 border-b border-[#C9A461]/30 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+            <h3 className="font-bold text-[#3D0808]">Jornada · {formatDateReadable(group[0].date)}</h3>
+            <div className="flex flex-wrap gap-2 text-xs">{live && <span className="rounded-full bg-emerald-100 px-2.5 py-1 font-semibold text-emerald-800">Vigente v{live.version}</span>}{candidate && <span className="rounded-full bg-violet-100 px-2.5 py-1 font-semibold text-violet-800">Última versión v{candidate.version} · {candidate.status}</span>}{!live && !candidate && <span className="text-stone-500">Solo historial</span>}</div>
+          </header>
+          <div className="grid gap-3 p-3 sm:p-4">{group.map(menu => (
           <div key={menu.id} className="bg-white rounded-2xl border border-stone-200 p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="font-bold text-[#3D0808] text-base">{menu.title}</h3>
+                <h3 className="font-bold text-[#3D0808] text-base">{formatDateReadable(menu.date)}</h3>
                 <StatusBadge status={menu.status} />
                 <span className="text-xs px-2 py-0.5 rounded bg-stone-100 text-stone-600 font-mono">v{menu.version}</span>
               </div>
+              <p className="text-sm font-semibold text-stone-700">{menu.title}</p>
               <p className="text-xs text-stone-500">
-                Vigencia: {formatDateReadable(menu.date)} • {menu.dishIds.length} platos seleccionados
+                {formatDateReadable(menu.date)} • {(menu.items || []).length} platos • Identidad {menu.menuDateId || menu.dateKey || `ata-menu:${menu.date}`}
               </p>
+              <p className="text-xs text-stone-500">{menu.notes || 'Sin descripción'}</p>
+              {menu.requestedAt && <p className="text-xs text-blue-700">Solicitud enviada: {new Date(menu.requestedAt).toLocaleString('es-CO')}</p>}
               {menu.authorized && (
                 <p className="text-xs text-emerald-700 font-medium flex items-center gap-1">
                   <ShieldCheck className="w-3.5 h-3.5" /> Autorizado oficialmente para publicación y exportación PNG
                 </p>
               )}
+              {menu.authorizationRequests?.some(request => request.status === 'Pendiente') && <p className="text-xs text-violet-700 font-medium">Existe una solicitud de autorización pendiente</p>}
+              {menu.status === 'Publicado' && <p className="text-xs text-emerald-700 font-medium">Versión vigente para esta jornada</p>}
+              {menu.status === 'Aprobado y programado' && <p className="text-xs text-blue-700 font-medium">Se activa al consultar la aplicación en su fecha · no corre con el navegador cerrado</p>}
+              {(menu.history || []).length > 0 && <details className="pt-1 text-xs text-stone-600"><summary className="cursor-pointer font-semibold">Historial de versión ({menu.history.length})</summary><ul className="mt-2 space-y-1">{menu.history.slice().reverse().map((entry, index) => <li key={`${entry.at}-${index}`}>{entry.type} · {new Date(entry.at).toLocaleString('es-CO')}{entry.reason ? ` · ${entry.reason}` : ''}</li>)}</ul></details>}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {menu.status !== 'Publicado' ? (
-                <button
-                  onClick={() => authorizeAndPublish(menu.id)}
-                  className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <ShieldCheck className="w-4 h-4" />
-                  Autorizar y publicar
+              {['Borrador', 'Rechazado', 'Aprobado y programado'].includes(menu.status) && (
+                <button onClick={() => startEdit(menu)} className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 text-xs font-semibold flex items-center gap-1.5">
+                  <FileText className="w-4 h-4" /> Editar menú
                 </button>
-              ) : (
+              )}
+              {menu.status === 'Borrador' && (
+                <button onClick={() => requestApproval(menu.id)} className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4" /> Solicitar autorización
+                </button>
+              )}
+              {menu.status === 'Pendiente de autorización' && (
+                <>
+                <button onClick={() => startEdit(menu)} className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 text-xs font-semibold flex items-center gap-1.5"><FileText className="w-4 h-4" /> Editar menú</button>
+                <button onClick={() => publishMenu(menu.id)} className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4" /> {menu.date > todayISO() ? 'Autorizar y programar' : 'Autorizar y publicar'}
+                </button>
+                <button onClick={() => { setRejectTarget(menu); setRejectReason(''); }} className="px-4 py-2 rounded-xl border border-red-300 text-red-700 text-xs font-semibold">Rechazar</button>
+                </>
+              )}
+              {menu.status === 'Borrador' && <button onClick={() => setConfirmAction({ menu, kind: 'delete' })} className="px-4 py-2 rounded-xl border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-1.5"><Trash2 className="w-4 h-4" /> Eliminar menú</button>}
+              {menu.status === 'Pendiente de autorización' && <button onClick={() => setConfirmAction({ menu, kind: 'delete' })} className="px-4 py-2 rounded-xl border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-1.5"><Trash2 className="w-4 h-4" /> Retirar solicitud y eliminar</button>}
+              {menu.status === 'Rechazado' && <button onClick={() => setConfirmAction({ menu, kind: 'delete' })} className="px-4 py-2 rounded-xl border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-1.5"><Trash2 className="w-4 h-4" /> Eliminar menú</button>}
+              {menu.status === 'Aprobado y programado' && <button onClick={() => setConfirmAction({ menu, kind: 'cancel' })} className="px-4 py-2 rounded-xl border border-amber-300 text-amber-800 text-xs font-semibold">Cancelar programación</button>}
+              {menu.status === 'Publicado' && <button onClick={() => setConfirmAction({ menu, kind: 'retire' })} className="px-4 py-2 rounded-xl border border-red-200 text-red-700 text-xs font-semibold">Retirar publicación</button>}
+              {menu.status === 'Publicado' && (
+                <>
+                  <button onClick={() => startEdit(menu)} className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 text-xs font-semibold flex items-center gap-1.5">
+                    <FileText className="w-4 h-4" /> Editar menú
+                  </button>
                 <button
                   onClick={() => setAdminTab('exportaciones')}
                   className="px-4 py-2 rounded-xl bg-[#4E0D0D] hover:bg-[#3D0808] text-[#E5C787] text-xs font-semibold flex items-center gap-1.5"
@@ -1866,11 +2020,16 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
                   <Download className="w-4 h-4" />
                   Exportar menú como imagen
                 </button>
+                </>
               )}
             </div>
           </div>
-        ))}
+          ))}</div>
+        </section>;
+        })}
       </div>
+      {confirmAction && <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="menu-confirm-title"><div className="w-full max-w-md rounded-2xl bg-[#FDF9F2] p-5 shadow-2xl"><h3 id="menu-confirm-title" className="text-lg font-bold text-[#3D0808]">{confirmAction.kind === 'delete' ? 'Confirmar eliminación' : confirmAction.kind === 'cancel' ? 'Cancelar programación' : 'Retirar publicación'}</h3><p className="mt-2 text-sm text-stone-700"><strong>{formatDateReadable(confirmAction.menu.date)} · {confirmAction.menu.title}</strong></p><p className="mt-2 text-sm text-stone-600">{confirmAction.kind === 'delete' ? (getDeleteBlockReason(confirmAction.menu.id) || 'Se eliminará este registro. No se borrarán pedidos, inventario ni movimientos.') : 'Se conservará la versión y su historial.'}</p><div className="mt-5 flex flex-wrap justify-end gap-2"><button onClick={() => setConfirmAction(null)} className="min-h-11 rounded-xl border border-stone-300 px-4 text-sm font-semibold">Volver</button><button disabled={confirmAction.kind === 'delete' && Boolean(getDeleteBlockReason(confirmAction.menu.id))} onClick={() => { const { menu, kind } = confirmAction; const ok = kind === 'delete' ? deleteMenu(menu.id) : kind === 'cancel' ? cancelSchedule(menu.id) : retireMenu(menu.id); if (ok) setConfirmAction(null); }} className="min-h-11 rounded-xl bg-[#4E0D0D] px-4 text-sm font-semibold text-[#E5C787] disabled:opacity-40">Confirmar</button></div></div></div>}
+      {rejectTarget && <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="menu-reject-title"><form onSubmit={(event) => { event.preventDefault(); if (rejectMenu(rejectTarget.id, rejectReason)) setRejectTarget(null); }} className="w-full max-w-md rounded-2xl bg-[#FDF9F2] p-5 shadow-2xl"><h3 id="menu-reject-title" className="text-lg font-bold text-[#3D0808]">Rechazar solicitud</h3><p className="mt-2 text-sm text-stone-700">{formatDateReadable(rejectTarget.date)} · {rejectTarget.title}</p><label className="mt-4 block text-sm font-semibold">Motivo obligatorio<textarea required minLength={3} value={rejectReason} onChange={event => setRejectReason(event.target.value)} rows={3} className="mt-1 w-full rounded-xl border border-stone-300 bg-white p-3" /></label><div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setRejectTarget(null)} className="min-h-11 rounded-xl border border-stone-300 px-4 text-sm font-semibold">Volver</button><button type="submit" className="min-h-11 rounded-xl bg-red-700 px-4 text-sm font-semibold text-white">Rechazar menú</button></div></form></div>}
     </div>
   );
 }
@@ -1878,14 +2037,14 @@ function AdminMenus({ menus, setMenus, catalog, showToast, setAdminTab }) {
 // ==========================================
 // ADMIN MODULE 3: CATÁLOGO DE PLATOS (REAL DEVICE UPLOAD)
 // ==========================================
-function AdminCatalog({ catalog, setCatalog, showToast }) {
+function AdminCatalog({ catalog, saveDish, showToast }) {
   const [editingId, setEditingId] = useState(null);
   const [uploadError, setUploadError] = useState('');
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef(null);
 
   const emptyForm = {
-    name: '', description: '', price: 22000, active: true, available: 20, isSpecial: false,
+    name: '', description: '', price: 22000, active: true, isSpecial: false,
     uploadedImage: null, objectPosition: 'center'
   };
   const [form, setForm] = useState(emptyForm);
@@ -1924,23 +2083,21 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
       return;
     }
     if (editingId) {
-      setCatalog(prev => prev.map(d => d.id === editingId ? { ...d, ...form, price: Number(form.price), available: Number(form.available) } : d));
-      showToast('Plato actualizado correctamente.');
+      if (!saveDish({ ...form, price: Number(form.price) }, editingId)) return;
     } else {
       const newDish = {
         id: `dish-${Date.now()}`,
         ...form,
         price: Number(form.price),
-        available: Number(form.available),
-        prepared: Number(form.available),
+        available: 0,
+        prepared: 0,
         reserved: 0,
         sold: 0,
         waste: 0,
         minStock: 5,
         demoImage: 'https://images.unsplash.com/photo-1598515214211-89d3c73ae83b?auto=format&fit=crop&w=900&q=80'
       };
-      setCatalog(prev => [newDish, ...prev]);
-      showToast('Plato agregado al catálogo.');
+      if (!saveDish(newDish, null)) return;
     }
     setForm(emptyForm);
     setEditingId(null);
@@ -1953,7 +2110,6 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
       description: dish.description,
       price: dish.price,
       active: dish.active,
-      available: dish.available,
       isSpecial: dish.isSpecial,
       uploadedImage: dish.uploadedImage || null,
       objectPosition: dish.objectPosition || 'center'
@@ -2043,16 +2199,12 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
         </div>
 
         {/* 4. Precio */}
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 gap-3">
           <div>
             <label className="block text-xs font-bold text-[#3D0808] mb-1">4. Precio (COP)</label>
             <input type="number" min="0" value={form.price} onChange={e => setForm({ ...form, price: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm" />
           </div>
-          {/* 6. Porciones */}
-          <div>
-            <label className="block text-xs font-bold text-[#3D0808] mb-1">6. Porciones disp.</label>
-            <input type="number" min="0" value={form.available} onChange={e => setForm({ ...form, available: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm" />
-          </div>
+          <p className="rounded-xl bg-[#FDF9F2] border border-[#C9A461]/40 p-3 text-xs text-stone-600">Las cantidades se gestionan por fecha en Inventario del Día, después de aprobar el menú correspondiente.</p>
         </div>
 
         {/* 5. Disponibilidad */}
@@ -2104,7 +2256,7 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
               </div>
               <p className="text-xs text-stone-500 mt-0.5 line-clamp-2">{dish.description}</p>
               <p className="text-[11px] text-stone-400 mt-1">
-                {dish.available} disponibles • {dish.active ? 'Activo' : 'Inactivo'}
+                {dish.active ? 'Activo' : 'Inactivo'} • Stock por jornada
               </p>
             </div>
             <button onClick={() => startEdit(dish)} className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs font-semibold hover:bg-stone-50 shrink-0">
@@ -2120,11 +2272,52 @@ function AdminCatalog({ catalog, setCatalog, showToast }) {
 // ==========================================
 // ADMIN MODULE 4: GESTIÓN DE PEDIDOS
 // ==========================================
-function AdminOrders({ orders, updateOrderStatus }) {
+function AdminOrders({ orders, catalog, updateOrderStatus, saveOrder, cancelDelivery }) {
   const [filterStatus, setFilterStatus] = useState('Todos');
+  const [editing, setEditing] = useState(null);
+  const [deliveryToCancel, setDeliveryToCancel] = useState(null);
+  const [deliveryReason, setDeliveryReason] = useState('');
+  const [addingDishId, setAddingDishId] = useState('');
   const statuses = ['Todos', 'Pendiente de confirmación', 'Confirmado', 'En preparación', 'Entregado', 'Cancelado'];
 
   const filtered = filterStatus === 'Todos' ? orders : orders.filter(o => o.status === filterStatus);
+
+  const startEdit = (order) => {
+    setEditing(structuredClone(order));
+    setAddingDishId(catalog.find((dish) => dish.active && dish.available > 0)?.id || '');
+  };
+
+  const updateItem = (index, field, value) => setEditing((current) => ({
+    ...current,
+    items: current.items.map((item, itemIndex) => itemIndex === index ? { ...item, [field]: value, subtotal: field === 'qty' ? item.price * Number(value) : item.subtotal } : item)
+  }));
+
+  const addDish = () => {
+    const dish = catalog.find((item) => item.id === addingDishId);
+    if (!dish) return;
+    const existingIndex = editing.items.findIndex((item) => item.dishId === dish.id);
+    if (existingIndex >= 0) {
+      updateItem(existingIndex, 'qty', editing.items[existingIndex].qty + 1);
+      return;
+    }
+    setEditing((current) => ({ ...current, items: [...current.items, { dishId: dish.id, name: dish.name, price: dish.price, unitPrice: dish.price, qty: 1, subtotal: dish.price, notes: '' }] }));
+  };
+
+  const submitEdit = (event) => {
+    event.preventDefault();
+    const saved = saveOrder(editing.id, editing);
+    if (saved) setEditing(null);
+  };
+
+  const submitDeliveryCancellation = (event) => {
+    event.preventDefault();
+    if (!deliveryReason.trim()) return;
+    const saved = cancelDelivery(deliveryToCancel.id, deliveryReason.trim());
+    if (saved) {
+      setDeliveryToCancel(null);
+      setDeliveryReason('');
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -2169,21 +2362,68 @@ function AdminOrders({ orders, updateOrderStatus }) {
             </div>
 
             <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center gap-2">
-              <span className="text-xs text-stone-500 mr-1">Cambiar estado:</span>
-              {['Confirmado', 'En preparación', 'Entregado', 'Cancelado'].map(st => (
-                <button
-                  key={st}
-                  disabled={order.status === st}
-                  onClick={() => updateOrderStatus(order.id, st)}
-                  className="px-3 py-1 rounded-lg border border-stone-300 text-xs font-semibold hover:bg-[#4E0D0D] hover:text-[#E5C787] disabled:opacity-40 transition"
-                >
-                  {st}
-                </button>
-              ))}
+              {order.status === 'Entregado' ? (
+                <button onClick={() => { setDeliveryToCancel(order); setDeliveryReason(''); }} className="min-h-10 px-4 py-2 rounded-lg border border-red-300 bg-red-50 text-xs font-bold text-red-800 hover:bg-red-100">Cancelar entrega</button>
+              ) : order.status !== 'Cancelado' ? (
+                <>
+                  <span className="text-xs text-stone-500 mr-1">Cambiar estado:</span>
+                  {(
+                    order.status === 'Pendiente de confirmación' ? ['Confirmado', 'Cancelado'] :
+                    order.status === 'Confirmado' ? ['En preparación', 'Entregado', 'Cancelado'] :
+                    order.status === 'En preparación' ? ['Entregado', 'Cancelado'] : []
+                  ).map(st => (
+                    <button key={st} onClick={() => updateOrderStatus(order.id, st)} className="min-h-10 px-3 py-2 rounded-lg border border-stone-300 text-xs font-semibold hover:bg-[#4E0D0D] hover:text-[#E5C787] transition">{st}</button>
+                  ))}
+                  <button onClick={() => startEdit(order)} className="min-h-10 px-3 py-2 rounded-lg border border-[#C9A461] text-xs font-semibold text-[#4E0D0D] hover:bg-[#FDF9F2]">Corregir trazabilidad</button>
+                </>
+              ) : <span className="text-xs text-stone-500">Pedido cancelado · historial conservado</span>}
             </div>
+            {order.deliveryCancellationReason && <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900"><strong>Entrega cancelada:</strong> {order.deliveryCancellationReason} · {new Date(order.deliveryCancelledAt).toLocaleString('es-CO')}</p>}
+            {((order.statusHistory || []).length > 0 || (order.history || []).length > 0) && <details className="border-t border-stone-100 pt-2 text-xs text-stone-600"><summary className="cursor-pointer font-semibold text-[#4E0D0D]">Ver historial del pedido</summary><ul className="mt-2 space-y-1">{[...(order.statusHistory || []).map(item => ({ ...item, description: `${item.from} → ${item.to}${item.reason ? ` · ${item.reason}` : ''}` })), ...(order.history || []).map(item => ({ ...item, description: `${item.type === 'Edición' ? 'Corrección de trazabilidad' : item.type}${item.reason ? ` · ${item.reason}` : ''}` }))].sort((a, b) => new Date(a.at) - new Date(b.at)).map((item, index) => <li key={`${item.at}-${index}`}>{new Date(item.at).toLocaleString('es-CO')} · {item.description}</li>)}</ul></details>}
           </div>
         ))}
       </div>
+
+      {editing && (
+        <form onSubmit={submitEdit} className="fixed inset-0 z-50 bg-black/50 p-3 sm:p-6 flex items-center justify-center">
+          <div className="w-full max-w-3xl max-h-[92vh] overflow-y-auto bg-[#FDF9F2] rounded-2xl p-4 sm:p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div><h3 className="text-lg font-bold text-[#3D0808]">Corregir trazabilidad · {editing.id}</h3><p className="text-xs text-stone-600 mt-1">El total se recalcula y cada cambio conserva el snapshot anterior.</p></div>
+              <button type="button" onClick={() => setEditing(null)} className="p-2 rounded-lg hover:bg-stone-200" aria-label="Cerrar edición"><X className="w-5 h-5" /></button>
+            </div>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <label className="text-xs font-semibold">Cliente<input value={editing.customerName || ''} onChange={event => setEditing({ ...editing, customerName: event.target.value })} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm" /></label>
+              <label className="text-xs font-semibold">Teléfono<input value={editing.phone || ''} onChange={event => setEditing({ ...editing, phone: event.target.value })} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm" /></label>
+              <label className="text-xs font-semibold sm:col-span-2">Dirección<input value={editing.address || ''} onChange={event => setEditing({ ...editing, address: event.target.value })} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm" /></label>
+              <label className="text-xs font-semibold sm:col-span-2">Observaciones<textarea value={editing.notes || ''} onChange={event => setEditing({ ...editing, notes: event.target.value })} rows={2} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm" /></label>
+            </div>
+            <div className="space-y-2">
+              {editing.items.map((item, index) => (
+                <div key={`${item.dishId}-${index}`} className="grid grid-cols-[1fr_84px_38px] sm:grid-cols-[1fr_110px_40px] gap-2 items-center rounded-xl bg-white border border-stone-200 p-3">
+                  <div className="min-w-0"><p className="truncate text-sm font-semibold text-[#3D0808]">{item.name}</p><p className="text-xs text-stone-500">{formatCOP(item.price)} c/u · {formatCOP(item.price * item.qty)}</p><input value={item.notes || ''} onChange={event => updateItem(index, 'notes', event.target.value)} placeholder="Observación del plato" className="mt-1 w-full rounded-md border border-stone-200 px-2 py-1 text-xs" /></div>
+                  <input type="number" min="1" step="1" value={item.qty} onChange={event => updateItem(index, 'qty', event.target.value === '' ? 1 : Number(event.target.value))} className="w-full rounded-lg border border-stone-300 px-2 py-2 text-center text-sm" aria-label={`Cantidad de ${item.name}`} />
+                  <button type="button" onClick={() => setEditing({ ...editing, items: editing.items.filter((_, itemIndex) => itemIndex !== index) })} className="p-2 rounded-lg text-red-700 hover:bg-red-50" aria-label={`Retirar ${item.name}`}><Trash2 className="w-4 h-4" /></button>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <select value={addingDishId} onChange={event => setAddingDishId(event.target.value)} className="flex-1 rounded-lg border border-stone-300 px-3 py-2 text-sm">{catalog.filter(dish => dish.active).map(dish => <option key={dish.id} value={dish.id}>{dish.name} · {dish.available} disponibles</option>)}</select>
+              <button type="button" onClick={addDish} className="px-4 py-2 rounded-lg border border-stone-300 text-sm font-semibold">Añadir producto</button>
+            </div>
+            <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">La corrección se guardará en la trazabilidad del pedido.</p>
+            <div className="flex items-center justify-between border-t border-stone-200 pt-3"><span className="text-base font-bold text-[#3D0808]">Total: {formatCOP(editing.items.reduce((sum, item) => sum + Number(item.price) * Number(item.qty), 0))}</span><div className="flex gap-2"><button type="button" onClick={() => setEditing(null)} className="px-4 py-2 rounded-lg border border-stone-300 text-sm">Cancelar</button><button type="submit" className="px-4 py-2 rounded-lg bg-[#4E0D0D] text-[#E5C787] text-sm font-bold">Guardar cambios</button></div></div>
+          </div>
+        </form>
+      )}
+      {deliveryToCancel && (
+        <form onSubmit={submitDeliveryCancellation} className="fixed inset-0 z-50 bg-black/50 p-3 sm:p-6 flex items-center justify-center">
+          <div className="w-full max-w-lg bg-[#FDF9F2] rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-[#C9A461]/50">
+            <div><h3 className="text-lg font-bold text-[#3D0808]">Cancelar entrega registrada</h3><p className="text-sm text-stone-600 mt-1">Pedido {deliveryToCancel.id}. Esta acción revierte una vez la venta y conserva el historial.</p></div>
+            <label className="block text-sm font-semibold text-[#3D0808]">Observación obligatoria<textarea required autoFocus value={deliveryReason} onChange={event => setDeliveryReason(event.target.value)} rows={3} className="mt-1 w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm" placeholder="Explica por qué no se completó la entrega" /></label>
+            <div className="flex justify-end gap-2"><button type="button" onClick={() => setDeliveryToCancel(null)} className="min-h-10 px-4 py-2 rounded-lg border border-stone-300 text-sm">Volver</button><button type="submit" className="min-h-10 px-4 py-2 rounded-lg bg-red-800 text-white text-sm font-bold">Confirmar cancelación</button></div>
+          </div>
+        </form>
+      )}
     </div>
   );
 }
@@ -2191,64 +2431,140 @@ function AdminOrders({ orders, updateOrderStatus }) {
 // ==========================================
 // ADMIN MODULE 5: INVENTARIO POR PORCIONES
 // ==========================================
-function AdminInventory({ catalog, setCatalog, showToast }) {
-  const adjustStock = (dishId, field, delta) => {
-    setCatalog(prev => prev.map(d => {
-      if (d.id !== dishId) return d;
-      const val = Math.max(0, (d[field] || 0) + delta);
-      return { ...d, [field]: val };
-    }));
-    showToast('Inventario actualizado.');
+function DailyQuantityControl({ value, onCommit, label, disabled = false, disableDecrease = false }) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => setDraft(String(value)), [value]);
+  const commit = () => {
+    if (!/^\d+$/.test(draft)) { setDraft(String(value)); return; }
+    onCommit(Number(draft));
   };
-
+  const step = (delta) => {
+    const current = /^\d+$/.test(draft) ? Number(draft) : value;
+    const next = Math.max(0, current + delta);
+    setDraft(String(next));
+    onCommit(next);
+  };
   return (
-    <div className="bg-white rounded-2xl border border-stone-200 overflow-x-auto">
-      <table className="w-full text-sm text-left">
-        <thead className="bg-[#FDF9F2] border-b border-stone-200 text-xs uppercase text-stone-600">
-          <tr>
-            <th className="p-4">Plato</th>
-            <th className="p-4 text-center">Preparadas</th>
-            <th className="p-4 text-center">Disponibles</th>
-            <th className="p-4 text-center">Reservadas</th>
-            <th className="p-4 text-center">Vendidas</th>
-            <th className="p-4 text-center">Merma</th>
-            <th className="p-4 text-center">Estado</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-stone-100">
-          {catalog.map(dish => {
-            const low = dish.available <= dish.minStock;
-            return (
-              <tr key={dish.id} className="hover:bg-stone-50">
-                <td className="p-4 font-semibold text-[#3D0808] flex items-center gap-2.5">
-                  <img src={getDishImage(dish)} alt={dish.name} className="w-9 h-9 rounded-lg object-cover shrink-0" />
-                  <span>{dish.name}</span>
-                </td>
-                <td className="p-4 text-center">{dish.prepared}</td>
-                <td className="p-4 text-center">
-                  <div className="inline-flex items-center gap-1.5">
-                    <button onClick={() => adjustStock(dish.id, 'available', -1)} className="w-6 h-6 rounded border text-xs">-</button>
-                    <span className={`font-bold w-6 ${low ? 'text-red-600' : 'text-emerald-700'}`}>{dish.available}</span>
-                    <button onClick={() => adjustStock(dish.id, 'available', 1)} className="w-6 h-6 rounded border text-xs">+</button>
-                  </div>
-                </td>
-                <td className="p-4 text-center text-blue-700 font-semibold">{dish.reserved}</td>
-                <td className="p-4 text-center font-semibold">{dish.sold}</td>
-                <td className="p-4 text-center">{dish.waste}</td>
-                <td className="p-4 text-center">
-                  {low ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-700">
-                      <AlertTriangle className="w-3 h-3" /> Stock bajo
-                    </span>
-                  ) : (
-                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">OK</span>
-                  )}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+    <div className="flex items-center justify-center gap-1.5">
+      <button type="button" disabled={disabled || disableDecrease} onClick={() => step(-1)} aria-label={`Disminuir ${label}`} className="min-w-10 min-h-10 rounded-lg border border-stone-300 bg-white text-lg font-bold text-[#4E0D0D] disabled:opacity-40">−</button>
+      <input type="number" min="0" step="1" inputMode="numeric" aria-label={label} value={draft} disabled={disabled} onChange={event => setDraft(event.target.value)} onBlur={commit} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commit(); } }} className="w-16 min-h-10 rounded-lg border border-stone-300 bg-white px-1 text-center font-bold text-sm disabled:bg-stone-100" />
+      <button type="button" disabled={disabled} onClick={() => step(1)} aria-label={`Aumentar ${label}`} className="min-w-10 min-h-10 rounded-lg border border-stone-300 bg-white text-lg font-bold text-[#4E0D0D] disabled:opacity-40">+</button>
+    </div>
+  );
+}
+
+function AdminInventory({ workflow, saveDailyInventory, saveWaste }) {
+  const [date, setDate] = useState(todayISO());
+  const [historicalEditEnabled, setHistoricalEditEnabled] = useState(false);
+  const [wasteDishId, setWasteDishId] = useState('');
+  const [wasteQuantity, setWasteQuantity] = useState('1');
+  const [wasteReason, setWasteReason] = useState('');
+  const [wasteError, setWasteError] = useState('');
+  const [confirmWaste, setConfirmWaste] = useState(false);
+  const [wasteActionId, setWasteActionId] = useState('');
+  const isHistorical = date < todayISO();
+  const controlsDisabled = isHistorical && !historicalEditEnabled;
+  const menu = getApprovedMenuForDate(workflow, date);
+  const dishes = getInventoryMenuDishes(workflow, date);
+  const balances = dishes.map((dish) => ({ dish, balance: calculateInventory(workflow, dish.id, date) })).filter((row) => row.balance);
+  const totals = calculateInventoryTotals(balances);
+  const reconciliationDelta = totals.prepared - totals.available - totals.reserved - totals.sold - totals.waste;
+  const reconciled = reconciliationDelta === 0 && totals.discrepancy === 0;
+  const wasteHistory = selectWasteHistory(workflow, date);
+  const save = (dish, field, value) => saveDailyInventory(date, dish.id, field, value);
+  const inheritedWasteFor = (dishId) => Number(workflow.inventoryDays?.[date]?.opening?.[dishId]?.waste) || 0;
+  const manualWasteFor = (dishId, balance) => Math.max(0, balance.waste - inheritedWasteFor(dishId));
+  const statusFor = (balance, dish) => balance.available === 0 ? 'Agotado' : balance.available <= Number(dish.minStock || 0) ? 'Stock bajo' : 'Disponible';
+  const statusStyle = { 'Disponible': 'bg-emerald-50 text-emerald-800', 'Stock bajo': 'bg-amber-50 text-amber-800', 'Agotado': 'bg-red-50 text-red-800' };
+  const closeWasteForm = () => {
+    setWasteDishId(''); setWasteQuantity('1'); setWasteReason(''); setWasteError(''); setConfirmWaste(false); setWasteActionId('');
+  };
+  const openWasteForm = (dishId) => {
+    setWasteDishId(dishId); setWasteQuantity('1'); setWasteReason(''); setWasteError(''); setConfirmWaste(false);
+    setWasteActionId(globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+  };
+  const prepareWasteConfirmation = (event) => {
+    event.preventDefault();
+    const rawQuantity = String(wasteQuantity).trim();
+    const quantity = Number(rawQuantity);
+    const balance = balances.find((row) => row.dish.id === wasteDishId)?.balance;
+    if (!/^[0-9]+$/.test(rawQuantity) || !Number.isSafeInteger(quantity) || quantity < 1) {
+      setWasteError('Ingresa una cantidad entera positiva, sin decimales.'); return;
+    }
+    if (!wasteReason.trim()) { setWasteError('La observación es obligatoria.'); return; }
+    if (!balance || quantity > balance.available) { setWasteError(`La cantidad no puede superar las ${balance?.available || 0} porciones disponibles.`); return; }
+    setWasteError(''); setConfirmWaste(true);
+  };
+  const confirmWasteRecord = () => {
+    const saved = saveWaste(date, wasteDishId, Number(wasteQuantity), wasteReason.trim(), wasteActionId);
+    if (saved) closeWasteForm();
+  };
+  const wasteBreakdown = (dishId, balance) => {
+    const inherited = inheritedWasteFor(dishId);
+    const manual = manualWasteFor(dishId, balance);
+    return inherited || manual ? `Heredada demo ${inherited} · Registrada ${manual}` : 'Sin pérdidas';
+  };
+  const rowControls = (dish, balance) => ({
+    prepared: <DailyQuantityControl disabled={controlsDisabled} label={`Preparadas ${dish.name}`} value={balance.prepared} onCommit={value => save(dish, 'prepared', value)} />,
+    reserved: <DailyQuantityControl disabled={controlsDisabled} disableDecrease={balance.manualReserved === 0} label={`Reservadas ${dish.name}`} value={balance.reserved} onCommit={value => save(dish, 'reserved', Math.max(0, value - balance.orderReserved))} />,
+    sold: <DailyQuantityControl disabled={controlsDisabled} disableDecrease={balance.manualSold === 0} label={`Vendidas ${dish.name}`} value={balance.sold} onCommit={value => save(dish, 'sold', Math.max(0, value - balance.orderSold))} />
+  });
+  const badge = (dish, balance) => <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${statusStyle[statusFor(balance, dish)]}`}>{statusFor(balance, dish)}</span>;
+  return (
+    <div className="space-y-4 sm:space-y-5">
+      <header className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+        <div><h2 className="font-bold text-xl sm:text-2xl text-[#3D0808]">Inventario del Día</h2><p className="text-sm text-stone-600 mt-1">Control de cantidades del menú aprobado</p></div>
+        <label className="text-xs font-bold text-[#3D0808]">Fecha de jornada<input type="date" value={date} onChange={event => { setDate(event.target.value); setHistoricalEditEnabled(false); }} className="mt-1 block min-h-11 w-full sm:w-auto rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm" /></label>
+      </header>
+      {menu ? <>
+        <div className="rounded-xl border border-[#C9A461]/40 bg-[#FDF9F2] px-4 py-3 text-sm text-[#4E0D0D]"><strong>{menu.title}</strong> · Versión {menu.version || 1} · {formatDateReadable(date)}</div>
+        {isHistorical && <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3"><p className="text-xs text-amber-900">Fecha histórica en modo consulta. {historicalEditEnabled ? 'La corrección está habilitada.' : 'Los controles están bloqueados para evitar cambios accidentales.'}</p><button type="button" onClick={() => setHistoricalEditEnabled(value => !value)} className="min-h-10 rounded-lg border border-amber-300 bg-white px-3 py-2 text-xs font-bold text-amber-900">{historicalEditEnabled ? 'Bloquear edición' : 'Habilitar corrección histórica'}</button></div>}
+        <section aria-label="Resumen de cantidades del día" className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2.5 sm:gap-3">
+          {[['Preparadas', totals.prepared], ['Disponibles', totals.available], ['Reservadas', totals.reserved], ['Vendidas', totals.sold]].map(([label, value]) => <div key={label} className="rounded-xl border border-stone-200 bg-white px-3 py-3 sm:px-4"><p className="text-[11px] sm:text-xs font-semibold text-stone-500">{label}</p><p className="mt-1 text-xl sm:text-2xl font-bold text-[#3D0808]">{value}</p></div>)}
+          <div className="col-span-2 flex items-center justify-between rounded-xl border border-[#C9A461]/50 bg-[#FDF9F2] px-3 py-2.5 sm:col-span-1 sm:block sm:px-4 sm:py-3"><div><p className="text-[11px] sm:text-xs font-semibold text-stone-600">Merma total</p><p className="text-[10px] text-stone-500">Saldo heredado + pérdidas registradas</p></div><p className="text-xl font-bold text-[#7C5618] sm:mt-1 sm:text-2xl">{totals.waste}</p></div>
+        </section>
+        <p role="status" className={`rounded-lg px-3 py-2 text-xs ${reconciled ? 'bg-emerald-50 text-emerald-800' : 'border border-amber-200 bg-amber-50 text-amber-900'}`}>
+          {reconciled ? 'Inventario conciliado: preparadas = disponibles + reservadas + vendidas + merma.' : `Inventario con diferencia de ${Math.abs(reconciliationDelta)} porción(es). Revisa los ajustes del día.`}
+        </p>
+        {balances.length ? <>
+          <div className="hidden lg:block overflow-x-auto rounded-2xl border border-stone-200 bg-white">
+            <table className="w-full min-w-[1060px] text-sm text-left">
+              <thead className="bg-[#FDF9F2] border-b border-stone-200 text-xs uppercase text-stone-600"><tr><th className="px-4 py-3">Plato</th><th className="px-3 py-3 text-center">Preparadas</th><th className="px-3 py-3 text-center">Disponibles</th><th className="px-3 py-3 text-center">Reservadas</th><th className="px-3 py-3 text-center">Vendidas</th><th className="px-3 py-3 text-center">Merma</th><th className="px-3 py-3 text-center">Estado</th><th className="px-3 py-3 text-center">Acción</th></tr></thead>
+              <tbody className="divide-y divide-stone-100">{balances.map(({ dish, balance }) => { const controls = rowControls(dish, balance); return <tr key={dish.id} className="hover:bg-stone-50"><td className="px-4 py-3"><div className="flex items-center gap-3"><img src={dish.image || getDishImage(dish)} alt={dish.name} className="h-11 w-11 rounded-lg object-cover" style={{ objectPosition: dish.objectPosition || 'center' }} /><span className="font-semibold text-[#3D0808]">{dish.name}</span></div></td><td className="px-2 py-3">{controls.prepared}</td><td className="px-3 py-3 text-center text-lg font-bold text-[#3D0808]">{balance.available}</td><td className="px-2 py-3"><div>{controls.reserved}<p className="mt-1 text-center text-[10px] text-stone-500">Pedidos {balance.orderReserved} · Manuales {balance.manualReserved}</p></div></td><td className="px-2 py-3"><div>{controls.sold}<p className="mt-1 text-center text-[10px] text-stone-500">Pedidos {balance.orderSold} · Manuales {balance.manualSold}</p></div></td><td className="px-3 py-3 text-center"><span className="font-bold text-[#3D0808]">{balance.waste || '—'}</span>{balance.waste > 0 && <p className="mt-1 text-[10px] text-stone-500">{wasteBreakdown(dish.id, balance)}</p>}</td><td className="px-3 py-3 text-center">{badge(dish, balance)}</td><td className="px-2 py-3 text-center"><button type="button" disabled={controlsDisabled || balance.available < 1} onClick={() => openWasteForm(dish.id)} className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[#C9A461]/60 px-2.5 py-2 text-xs font-semibold text-[#6D4815] hover:bg-[#FDF9F2] disabled:cursor-not-allowed disabled:opacity-50"><AlertTriangle className="h-3.5 w-3.5" />Registrar pérdida</button></td></tr>; })}</tbody>
+            </table>
+          </div>
+          <div className="lg:hidden space-y-3">{balances.map(({ dish, balance }) => { const controls = rowControls(dish, balance); return <article key={dish.id} className="rounded-2xl border border-stone-200 bg-white p-3.5 space-y-3"><div className="flex items-center gap-3"><img src={dish.image || getDishImage(dish)} alt={dish.name} className="h-14 w-14 rounded-xl object-cover" style={{ objectPosition: dish.objectPosition || 'center' }} /><div className="min-w-0 flex-1"><h3 className="truncate font-bold text-[#3D0808]">{dish.name}</h3><div className="mt-1">{badge(dish, balance)}</div></div><div className="text-right"><p className="text-[10px] uppercase text-stone-500">Disponibles</p><p className="text-xl font-bold text-[#3D0808]">{balance.available}</p></div></div><div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-stone-100 pt-2 text-[11px] text-stone-600"><span>Merma: <strong className="text-[#3D0808]">{balance.waste > 0 ? `${balance.waste} porción(es)` : 'Sin pérdidas'}</strong></span>{balance.waste > 0 && <span className="break-words">{wasteBreakdown(dish.id, balance)}</span>}</div><div className="grid grid-cols-1 gap-2 border-t border-stone-100 pt-3"><div className="flex items-center justify-between"><span className="text-sm font-semibold">Preparadas</span>{controls.prepared}</div><div><div className="flex items-center justify-between"><span className="text-sm font-semibold">Reservadas</span>{controls.reserved}</div><p className="text-right text-[10px] text-stone-500">Pedidos {balance.orderReserved} · Manuales {balance.manualReserved}</p></div><div><div className="flex items-center justify-between"><span className="text-sm font-semibold">Vendidas</span>{controls.sold}</div><p className="text-right text-[10px] text-stone-500">Pedidos {balance.orderSold} · Manuales {balance.manualSold}</p></div><button type="button" disabled={controlsDisabled || balance.available < 1} onClick={() => openWasteForm(dish.id)} className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-[#C9A461]/60 px-3 py-2 text-xs font-semibold text-[#6D4815] hover:bg-[#FDF9F2] disabled:cursor-not-allowed disabled:opacity-50"><AlertTriangle className="h-3.5 w-3.5" />Registrar pérdida</button></div></article>; })}</div>
+        </> : <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-6 text-center text-sm text-stone-600">El menú aprobado para esta jornada no contiene platos disponibles.</div>}
+        <p className="text-xs text-stone-500">Las cantidades reservadas y vendidas incluyen pedidos registrados por separado de los ajustes manuales.</p>
+        <details className="rounded-2xl border border-stone-200 bg-white">
+          <summary className="cursor-pointer list-none px-4 py-3 text-sm font-bold text-[#3D0808]">Historial de pérdidas · {wasteHistory.length}</summary>
+          <div className="space-y-2 border-t border-stone-100 p-3 sm:p-4">
+            {wasteHistory.length ? wasteHistory.map((item) => {
+              const dishName = workflow.catalog.find((dish) => dish.id === item.dishId)?.name || 'Plato no disponible';
+              return <article key={item.id} className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-xl bg-[#FDF9F2] p-3 text-xs sm:grid-cols-[1fr_1.2fr_0.6fr_1.6fr_1.2fr] sm:items-center">
+                <div className="col-span-2 min-w-0 sm:col-span-1"><span className="block text-[10px] font-semibold uppercase text-stone-500">Fecha</span><span className="break-words font-medium text-[#3D0808]">{item.date ? formatDateReadable(item.date) : 'Sin fecha histórica'}</span></div>
+                <div className="min-w-0"><span className="block text-[10px] font-semibold uppercase text-stone-500">Plato</span><span className="break-words font-medium text-[#3D0808]">{dishName}</span></div>
+                <div><span className="block text-[10px] font-semibold uppercase text-stone-500">Cantidad</span><span className="font-bold text-[#3D0808]">{item.quantity}</span></div>
+                <div className="col-span-2 min-w-0 sm:col-span-1"><span className="block text-[10px] font-semibold uppercase text-stone-500">Observación</span><span className="break-words text-stone-700">{item.reason || 'Sin observación conservada'}</span></div>
+                <div className="col-span-2 min-w-0 sm:col-span-1"><span className="block text-[10px] font-semibold uppercase text-stone-500">Tipo de movimiento</span><span className="break-words font-semibold text-[#6D4815]">{item.type}</span></div>
+              </article>;
+            }) : <p className="text-xs text-stone-500">Sin pérdidas registradas ni mermas heredadas para esta fecha.</p>}
+          </div>
+        </details>
+      </> : <div className="rounded-2xl border border-dashed border-[#C9A461] bg-[#FDF9F2] p-6 text-center"><h3 className="font-bold text-[#3D0808]">No hay menú aprobado para esta fecha</h3><p className="mt-1 text-sm text-stone-600">Solo se muestran y modifican cantidades de platos incluidos en una versión autorizada para la jornada.</p></div>}
+      {wasteDishId && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) closeWasteForm(); }}>
+        <section role="dialog" aria-modal="true" aria-labelledby="waste-dialog-title" className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-[#C9A461]/50 bg-[#FBF6EC] shadow-2xl">
+          <header className="flex items-start justify-between gap-3 rounded-t-2xl bg-[#4E0D0D] px-5 py-4 text-[#F8F0E1]"><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#D4AF37]">Inventario del día</p><h3 id="waste-dialog-title" className="mt-1 font-serif text-xl">{confirmWaste ? 'Confirmar pérdida' : 'Registrar pérdida'}</h3></div><button type="button" aria-label="Cerrar" onClick={closeWasteForm} className="rounded-lg p-1.5 text-[#E5C787] hover:bg-white/10"><X className="h-5 w-5" /></button></header>
+          {!confirmWaste ? <form onSubmit={prepareWasteConfirmation} className="space-y-4 p-5">
+            <label className="block text-xs font-bold text-[#3D0808]">Plato<select value={wasteDishId} onChange={event => setWasteDishId(event.target.value)} className="mt-1 block min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-normal" required>{balances.map(({ dish }) => <option key={dish.id} value={dish.id}>{dish.name}</option>)}</select></label>
+            <p className="rounded-lg border border-[#C9A461]/40 bg-white px-3 py-2 text-xs text-stone-600">Fecha del inventario: <strong className="text-[#3D0808]">{formatDateReadable(date)}</strong></p>
+            <label className="block text-xs font-bold text-[#3D0808]">Porciones perdidas<input type="number" min="1" step="1" inputMode="numeric" value={wasteQuantity} onChange={event => setWasteQuantity(event.target.value)} className="mt-1 block min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-normal" required /><span className="mt-1 block font-normal text-stone-500">Disponibles: {balances.find(row => row.dish.id === wasteDishId)?.balance.available || 0}</span></label>
+            <label className="block text-xs font-bold text-[#3D0808]">Motivo u observación obligatoria<textarea value={wasteReason} onChange={event => setWasteReason(event.target.value)} rows={3} maxLength={500} className="mt-1 block w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-normal" placeholder="Ej.: preparación dañada antes del servicio" required /></label>
+            {wasteError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">{wasteError}</p>}
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={closeWasteForm} className="min-h-11 rounded-xl border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-700">Cancelar</button><button type="submit" className="min-h-11 rounded-xl bg-[#4E0D0D] px-4 py-2 text-sm font-bold text-[#E5C787]">Revisar pérdida</button></div>
+          </form> : <div className="space-y-4 p-5"><p className="text-sm text-stone-700">Al confirmar, se registrará un movimiento trazable y se descontarán porciones de la disponibilidad.</p><div className="space-y-2 rounded-xl border border-[#C9A461]/40 bg-white p-4 text-sm"><p><span className="text-stone-500">Plato:</span> <strong className="text-[#3D0808]">{balances.find(row => row.dish.id === wasteDishId)?.dish.name}</strong></p><p><span className="text-stone-500">Fecha:</span> <strong className="text-[#3D0808]">{formatDateReadable(date)}</strong></p><p><span className="text-stone-500">Cantidad:</span> <strong className="text-[#3D0808]">{wasteQuantity}</strong></p><p className="break-words"><span className="text-stone-500">Observación:</span> <strong className="text-[#3D0808]">{wasteReason.trim()}</strong></p></div>{wasteError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">{wasteError}</p>}<div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setConfirmWaste(false)} className="min-h-11 rounded-xl border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-700">Volver</button><button type="button" onClick={confirmWasteRecord} className="min-h-11 rounded-xl bg-[#4E0D0D] px-4 py-2 text-sm font-bold text-[#E5C787]">Confirmar registro</button></div></div>}
+        </section>
+      </div>}
     </div>
   );
 }
@@ -2505,8 +2821,8 @@ function AdminExports({ activeMenu, catalog, settings, exportHistory, setExportH
 
   const menuDishes = useMemo(() => {
     if (!activeMenu) return [];
-    return activeMenu.dishIds.map(id => catalog.find(d => d.id === id)).filter(Boolean);
-  }, [activeMenu, catalog]);
+    return (activeMenu.publishedSnapshot || activeMenu.items || []).filter(item => item.active && item.menuAvailable);
+  }, [activeMenu]);
 
   // Draw gourmet composition on HTML5 Canvas
   useEffect(() => {
