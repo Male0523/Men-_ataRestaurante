@@ -8,13 +8,10 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
 
-from .models import Menu, MenuAuthorizationRequest, MenuHistory, MenuItem
+from .models import Menu, MenuAuthorizationRequest, MenuItem
 from .serializers import MenuSerializer, PublicMenuSerializer
 from .public import public_menus
-
-
-def record_menu_event(menu, event_type, **details):
-    return MenuHistory.objects.create(menu=menu, event_type=event_type, details=details)
+from .services import activate_due_menus, record_menu_event, replace_previous_publications
 
 
 def replace_menu_items(menu, items):
@@ -55,7 +52,7 @@ class MenuViewSet(viewsets.ModelViewSet):
         return Menu.objects.prefetch_related("items", "authorization_requests", "history").order_by("-date", "-version")
 
     def list(self, request, *args, **kwargs):
-        self.activate_due_menus()
+        activate_due_menus()
         return super().list(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
@@ -132,7 +129,7 @@ class MenuViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"], url_path="active", permission_classes=[AllowAny])
     def active(self, request):
-        self.activate_due_menus()
+        activate_due_menus()
         menu = public_menus().order_by("-version").first()
         return Response({"menu": PublicMenuSerializer(menu).data if menu else None})
 
@@ -185,7 +182,7 @@ class MenuViewSet(viewsets.ModelViewSet):
                 reason="",
             )
             if menu.status == Menu.Status.PUBLISHED:
-                self.replace_previous_publications(menu, now)
+                replace_previous_publications(menu)
             record_menu_event(menu, "Autorizado y programado" if should_schedule else "Autorizado y publicado")
         return Response(self.get_serializer(menu).data)
 
@@ -257,46 +254,3 @@ class MenuViewSet(viewsets.ModelViewSet):
             raise ValidationError({"status": "La solicitud fue reemplazada por una versión más reciente."})
         if not menu.authorization_requests.filter(status=MenuAuthorizationRequest.Status.PENDING).exists():
             raise ValidationError({"status": "La solicitud ya no está pendiente de decisión."})
-
-    def replace_previous_publications(self, menu, now):
-        previous = Menu.objects.select_for_update().filter(
-            date=menu.date, status=Menu.Status.PUBLISHED,
-        ).exclude(pk=menu.pk)
-        for old in previous:
-            old.status = Menu.Status.REPLACED
-            old.replaced_by = menu
-            old.save(update_fields=["status", "replaced_by", "updated_at"])
-            record_menu_event(old, "Publicación reemplazada", replaced_by=menu.pk)
-
-    def activate_due_menus(self):
-        now = timezone.now()
-        today = timezone.localdate()
-        with transaction.atomic():
-            expired_publications = Menu.objects.select_for_update().filter(
-                status=Menu.Status.PUBLISHED, date__lt=today,
-            )
-            for menu in expired_publications:
-                menu.status = Menu.Status.FINISHED
-                menu.save(update_fields=["status", "updated_at"])
-                record_menu_event(menu, "Jornada finalizada")
-            scheduled = Menu.objects.select_for_update().filter(
-                status=Menu.Status.SCHEDULED,
-                authorized=True,
-            ).filter(models_q_due(today, now))
-            for menu in scheduled:
-                if menu.date < today:
-                    menu.status = Menu.Status.FINISHED
-                    menu.authorized = False
-                    menu.save(update_fields=["status", "authorized", "updated_at"])
-                    record_menu_event(menu, "Activación omitida; la fecha ya pasó")
-                    continue
-                menu.status = Menu.Status.PUBLISHED
-                menu.published_at = now
-                menu.save(update_fields=["status", "published_at", "updated_at"])
-                self.replace_previous_publications(menu, now)
-                record_menu_event(menu, "Menú programado activado")
-
-
-def models_q_due(today, now):
-    from django.db.models import Q
-    return Q(date__lt=today) | Q(date=today, scheduled_at__lte=now)

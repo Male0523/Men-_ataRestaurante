@@ -55,7 +55,9 @@ class LoginProtectionTests(TestCase):
                "ALLOWED_HOSTS": "api.example.test", "CSRF_TRUSTED_ORIGINS": "https://app.example.test",
                "CORS_ALLOWED_ORIGINS": "", "TRUST_PROXY_SSL_HEADER": "True", "SECURE_SSL_REDIRECT": "True",
                "SESSION_COOKIE_SECURE": "True", "CSRF_COOKIE_SECURE": "True", "DB_NAME": "test",
-               "DB_USER": "test", "DB_PASSWORD": "test", "DB_HOST": "localhost", "DB_PORT": "5432"}
+               "DB_USER": "test", "DB_PASSWORD": "test", "DB_HOST": "localhost", "DB_PORT": "5432",
+               "AWS_STORAGE_BUCKET_NAME": "test-bucket", "AWS_S3_REGION_NAME": "test-region",
+               "AWS_ACCESS_KEY_ID": "test-only", "AWS_SECRET_ACCESS_KEY": "test-only"}
         command = [sys.executable, "-c", "import config.settings"]
         self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
         env["SECRET_KEY"] = "test-only-" + "abcdef0123456789" * 5

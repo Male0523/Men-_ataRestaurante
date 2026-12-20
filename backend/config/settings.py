@@ -40,6 +40,9 @@ DJANGO_ENV = os.getenv('DJANGO_ENV', 'development')
 if DJANGO_ENV not in ('development', 'production', 'test'):
     raise ImproperlyConfigured('DJANGO_ENV no es válido.')
 PRODUCTION = DJANGO_ENV == 'production'
+DB_SSLMODE = os.getenv('DB_SSLMODE', 'require')
+if PRODUCTION and DB_SSLMODE not in ('require', 'verify-ca', 'verify-full'):
+    raise ImproperlyConfigured('PostgreSQL de producción requiere TLS.')
 SECRET_KEY = os.getenv('SECRET_KEY')
 
 # SECURITY WARNING: don't run with debug turned on in production!
@@ -71,6 +74,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -113,6 +117,7 @@ DATABASES = {
         'HOST': os.getenv('DB_HOST', '127.0.0.1'),
         'PORT': os.getenv('DB_PORT', '5432'),
         'CONN_MAX_AGE': 60,
+        'OPTIONS': {'sslmode': DB_SSLMODE} if PRODUCTION else {},
     }
 }
 
@@ -151,11 +156,37 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = Path(os.getenv('STATIC_ROOT', BASE_DIR / 'staticfiles'))
 
 # Imágenes cargadas por los administradores
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage' if PRODUCTION else 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+}
+
+if PRODUCTION:
+    AWS_STORAGE_BUCKET_NAME = os.getenv('AWS_STORAGE_BUCKET_NAME', '')
+    AWS_S3_REGION_NAME = os.getenv('AWS_S3_REGION_NAME', '')
+    AWS_S3_ENDPOINT_URL = os.getenv('AWS_S3_ENDPOINT_URL') or None
+    AWS_S3_CUSTOM_DOMAIN = os.getenv('AWS_S3_CUSTOM_DOMAIN') or None
+    AWS_ACCESS_KEY_ID = os.getenv('AWS_ACCESS_KEY_ID', '')
+    AWS_SECRET_ACCESS_KEY = os.getenv('AWS_SECRET_ACCESS_KEY', '')
+    if not all((AWS_STORAGE_BUCKET_NAME, AWS_S3_REGION_NAME, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY)):
+        raise ImproperlyConfigured('Producción requiere bucket, región y credenciales S3 explícitos.')
+    if AWS_S3_ENDPOINT_URL and (urlsplit(AWS_S3_ENDPOINT_URL).scheme != 'https' or not urlsplit(AWS_S3_ENDPOINT_URL).netloc):
+        raise ImproperlyConfigured('El endpoint S3 debe usar HTTPS.')
+    if AWS_S3_CUSTOM_DOMAIN and any(char in AWS_S3_CUSTOM_DOMAIN for char in '/?#@'):
+        raise ImproperlyConfigured('El dominio público S3 debe ser un hostname sin ruta.')
+    AWS_DEFAULT_ACL = None
+    AWS_QUERYSTRING_AUTH = False
+    STORAGES['default'] = {
+        'BACKEND': 'storages.backends.s3.S3Storage',
+        'OPTIONS': {'file_overwrite': False, 'default_acl': None, 'querystring_auth': False},
+    }
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
@@ -177,6 +208,7 @@ if SESSION_COOKIE_SAMESITE not in ('Lax', 'Strict') or CSRF_COOKIE_SAMESITE not 
 TRUST_PROXY_SSL_HEADER = env_bool('TRUST_PROXY_SSL_HEADER', False)
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https') if TRUST_PROXY_SSL_HEADER else None
 SECURE_SSL_REDIRECT = env_bool('SECURE_SSL_REDIRECT', PRODUCTION)
+SECURE_REDIRECT_EXEMPT = [r'^health/$']
 SECURE_HSTS_SECONDS = int(os.getenv('SECURE_HSTS_SECONDS', '0'))
 SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool('SECURE_HSTS_INCLUDE_SUBDOMAINS', False)
 SECURE_HSTS_PRELOAD = env_bool('SECURE_HSTS_PRELOAD', False)
