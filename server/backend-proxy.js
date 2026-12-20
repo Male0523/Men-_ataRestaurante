@@ -9,9 +9,10 @@ export function backendOrigin(value) {
   return url.origin;
 }
 
-export async function proxyBackend(request, originValue, fetchImpl = fetch) {
+export async function proxyBackend(request, originValue, fetchImpl = fetch, stagingGateToken) {
   let origin;
   try { origin = backendOrigin(originValue); } catch {
+    console.error('proxy_configuration_invalid');
     return Response.json({ detail: 'Servicio no configurado.' }, { status: 503 });
   }
   const incoming = new URL(request.url);
@@ -23,6 +24,7 @@ export async function proxyBackend(request, originValue, fetchImpl = fetch) {
   }
   const headers = new Headers();
   for (const name of requestHeaders) if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+  if (stagingGateToken) headers.set('x-ata-staging-gate', stagingGateToken);
   const options = { method: request.method, headers, redirect: 'manual', signal: AbortSignal.timeout(30000) };
   if (!['GET', 'HEAD'].includes(request.method) && request.body) {
     options.body = request.body;
@@ -30,6 +32,7 @@ export async function proxyBackend(request, originValue, fetchImpl = fetch) {
   }
   try {
     const upstream = await fetchImpl(`${origin}${path}${incoming.search}`, options);
+    if (upstream.status >= 500) console.error('proxy_upstream_error', upstream.status);
     const outgoing = new Headers({ 'cache-control': 'private, no-store' });
     for (const name of responseHeaders) if (upstream.headers.has(name)) outgoing.set(name, upstream.headers.get(name));
     for (const cookie of upstream.headers.getSetCookie()) outgoing.append('set-cookie', cookie);
@@ -41,6 +44,7 @@ export async function proxyBackend(request, originValue, fetchImpl = fetch) {
     return new Response([204, 205, 304].includes(upstream.status) || request.method === 'HEAD' ? null : upstream.body,
       { status: upstream.status, headers: outgoing });
   } catch {
+    console.error('proxy_upstream_unavailable');
     return Response.json({ detail: 'No fue posible conectar con el servicio.' }, { status: 502 });
   }
 }

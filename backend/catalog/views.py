@@ -1,4 +1,6 @@
 
+import logging
+
 from rest_framework import mixins, viewsets
 from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.exceptions import APIException
@@ -18,6 +20,7 @@ def save_dish(serializer):
     try:
         serializer.save()
     except (Boto3Error, BotoCoreError, ClientError, OSError):
+        logging.getLogger('ata.storage').error('image_storage_unavailable')
         raise ImageStorageUnavailable() from None
 
 

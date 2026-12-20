@@ -18,7 +18,8 @@ from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / '.env')
+if os.getenv('DJANGO_ENV') not in ('staging', 'production'):
+    load_dotenv(BASE_DIR / '.env')
 
 
 # Quick-start development settings - unsuitable for production
@@ -37,9 +38,9 @@ def env_list(name, default=''):
 
 
 DJANGO_ENV = os.getenv('DJANGO_ENV', 'development')
-if DJANGO_ENV not in ('development', 'production', 'test'):
+if DJANGO_ENV not in ('development', 'staging', 'production', 'test'):
     raise ImproperlyConfigured('DJANGO_ENV no es válido.')
-PRODUCTION = DJANGO_ENV == 'production'
+PRODUCTION = DJANGO_ENV in ('staging', 'production')
 DB_SSLMODE = os.getenv('DB_SSLMODE', 'require')
 if PRODUCTION and DB_SSLMODE not in ('require', 'verify-ca', 'verify-full'):
     raise ImproperlyConfigured('PostgreSQL de producción requiere TLS.')
@@ -73,6 +74,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    'config.staging_gate.StagingGateMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'corsheaders.middleware.CorsMiddleware',
@@ -80,6 +82,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'config.request_audit.RequestAuditMiddleware',
     'accounts.middleware.PasswordChangeRequiredMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
@@ -187,6 +190,8 @@ if PRODUCTION:
         'BACKEND': 'storages.backends.s3.S3Storage',
         'OPTIONS': {'file_overwrite': False, 'default_acl': None, 'querystring_auth': False},
     }
+    if DJANGO_ENV == 'staging':
+        STORAGES['default']['BACKEND'] = 'config.staging_storage.StagingPrivateS3Storage'
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
@@ -232,8 +237,43 @@ if PRODUCTION:
     if not all(os.getenv(key) for key in ('DB_NAME', 'DB_USER', 'DB_PASSWORD', 'DB_HOST', 'DB_PORT')):
         raise ImproperlyConfigured('Producción requiere configuración PostgreSQL explícita.')
 
+if DJANGO_ENV == 'staging':
+    # The operator must confirm these independently against the staging resources.
+    expected = {
+        'DB_NAME': 'STAGING_DB_NAME',
+        'DB_HOST': 'STAGING_DB_HOST',
+        'AWS_STORAGE_BUCKET_NAME': 'STAGING_S3_BUCKET_NAME',
+    }
+    if any(not os.getenv(marker) or os.getenv(name) != os.getenv(marker)
+           for name, marker in expected.items()):
+        raise ImproperlyConfigured('Staging requiere identificar explícitamente su base y bucket aislados.')
+    if os.getenv('DB_NAME', '').casefold() == 'ata_dev' or os.getenv('DB_HOST', '').lower() in (
+        'localhost', '127.0.0.1', '::1', '0.0.0.0',
+    ):
+        raise ImproperlyConfigured('Staging no puede usar la base local.')
+    STAGING_GATE_TOKEN = os.getenv('STAGING_GATE_TOKEN', '')
+    if len(STAGING_GATE_TOKEN) < 32 or not STAGING_GATE_TOKEN.isascii() or STAGING_GATE_TOKEN == SECRET_KEY:
+        raise ImproperlyConfigured('Staging requiere un token de acceso independiente y seguro.')
+
 # Modelo de usuario personalizado de ATA
 AUTH_USER_MODEL = 'accounts.User'
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'filters': {'sanitize_django': {'()': 'config.request_audit.SanitizeDjangoLogFilter'}},
+    'handlers': {
+        'ata_console': {'class': 'logging.StreamHandler'},
+        'safe_django': {'class': 'logging.StreamHandler', 'filters': ['sanitize_django']},
+    },
+    'loggers': {
+        'django.request': {'handlers': ['safe_django'], 'level': 'WARNING', 'propagate': False},
+        'django.security': {'handlers': ['safe_django'], 'level': 'WARNING', 'propagate': False},
+        'ata.http': {'handlers': ['ata_console'], 'level': 'WARNING', 'propagate': False},
+        'ata.storage': {'handlers': ['ata_console'], 'level': 'ERROR', 'propagate': False},
+        'accounts.security': {'handlers': ['ata_console'], 'level': 'WARNING', 'propagate': False},
+    },
+}
 
 
 # Configuración de autenticación para la API ATA

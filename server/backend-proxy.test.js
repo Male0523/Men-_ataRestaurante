@@ -35,6 +35,17 @@ test('proxy rejects invalid origins and handles upstream failures without detail
   assert.equal((await proxyBackend(request, 'https://backend.example', async () => { throw Error('private'); })).status, 502);
 });
 
+test('staging gate is injected server-side and incoming gate headers are ignored', async () => {
+  const request = new Request('https://frontend.example/api/menus/active/', {
+    headers: { 'x-ata-staging-gate': 'untrusted' },
+  });
+  const response = await proxyBackend(request, 'https://backend.example', async (_url, options) => {
+    assert.equal(options.headers.get('x-ata-staging-gate'), 'server-test-token');
+    return new Response('ok');
+  }, 'server-test-token');
+  assert.equal(response.headers.get('x-ata-staging-gate'), null);
+});
+
 test('proxy preserves multipart uploads and rate-limit responses', async () => {
   const form = new FormData();
   form.append('name', 'Plato de prueba');
