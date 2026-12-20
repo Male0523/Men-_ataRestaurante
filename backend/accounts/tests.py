@@ -46,7 +46,8 @@ class AuthenticationApiTests(TestCase):
         self.client.force_login(self.admin)
         self.assertEqual(
             self.client.get(reverse("session-status")).json(),
-            {"authenticated": True, "username": "ata-admin", "is_staff": True},
+            {"authenticated": True, "username": "ata-admin", "is_staff": True,
+             "is_superuser": False, "must_change_password": False},
         )
 
     def test_session_does_not_authorize_authenticated_non_staff_user(self):
