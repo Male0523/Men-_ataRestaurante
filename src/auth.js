@@ -23,7 +23,7 @@ export async function fetchCsrfToken(fetchImpl = fetch) {
   return data.csrfToken;
 }
 
-export async function fetchAdminSession(fetchImpl = fetch) {
+export async function fetchSessionInfo(fetchImpl = fetch) {
   const response = await fetchImpl('/api/auth/session/', {
     method: 'GET',
     credentials: 'include',
@@ -33,8 +33,12 @@ export async function fetchAdminSession(fetchImpl = fetch) {
     throw new Error('No se pudo verificar la sesión.');
   }
 
-  const data = await readJson(response);
-  return Boolean(data.authenticated && data.is_staff);
+  return readJson(response);
+}
+
+export async function fetchAdminSession(fetchImpl = fetch) {
+  const data = await fetchSessionInfo(fetchImpl);
+  return Boolean(data.authenticated && data.is_staff && !data.must_change_password);
 }
 
 export async function loginAdmin(identifier, password, fetchImpl = fetch) {
@@ -71,4 +75,19 @@ export async function logoutAdmin(fetchImpl = fetch) {
   if (!response.ok || data.authenticated !== false) {
     throw new Error(data.detail || 'El servidor no confirmó el cierre de sesión.');
   }
+}
+
+export async function changePassword(input, fetchImpl = fetch) {
+  const csrfToken = await fetchCsrfToken(fetchImpl);
+  const response = await fetchImpl('/api/auth/password/change/', {
+    method: 'POST', credentials: 'include',
+    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+    body: JSON.stringify(input),
+  });
+  const data = await readJson(response);
+  if (!response.ok) {
+    const detail = data.detail || Object.values(data).flat().join(' ');
+    throw new Error(detail || 'No se pudo cambiar la contraseña.');
+  }
+  return data;
 }

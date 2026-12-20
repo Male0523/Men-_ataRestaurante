@@ -5,7 +5,7 @@ import {
   Calendar, BookOpen, ClipboardList, Package, BarChart3, Download,
   Settings, Upload, Image as ImageIcon, CheckCircle2, Sparkles, Share2,
   ChevronRight, ChevronLeft, Menu as MenuIcon, ArrowRight, RefreshCw,
-  FileText, FileSpreadsheet, ShieldCheck, AlertTriangle, MessageCircle, Heart, Award, Leaf
+  FileText, FileSpreadsheet, ShieldCheck, AlertTriangle, MessageCircle, Heart, Award, Leaf, Users
 } from 'lucide-react';
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip,
@@ -13,7 +13,8 @@ import {
 } from 'recharts';
 import { exportReportExcel, exportReportPdf, formatPeriodLabel, getPeriodBounds } from './src/reporting.js';
 import { fetchDashboardReport, fetchSalesReport } from './src/reports-api.js';
-import { fetchAdminSession, loginAdmin, logoutAdmin } from './src/auth.js';
+import { fetchAdminSession, fetchSessionInfo, loginAdmin, logoutAdmin } from './src/auth.js';
+import { RequiredPasswordChange, UsersAdmin } from './src/UsersAdmin.jsx';
 import { fetchCatalogData, mergeCatalogIntoWorkflow, normalizeCatalogDish, saveCatalogDish } from './src/catalog-api.js';
 import { approveMenu, cancelMenuSchedule as cancelBackendMenuSchedule, deleteMenu as deleteBackendMenu, fetchActiveMenu, fetchMenusAdmin, rejectMenu as rejectBackendMenu, requestMenuApproval as requestBackendMenuApproval, retireMenu as retireBackendMenu, saveMenuDraft as saveBackendMenuDraft, toDateTimeLocal } from './src/menus-api.js';
 import { buildWhatsAppOrderUrl, cancelDeliveredAdminOrder, createPublicOrder, fetchAdminOrders, transitionAdminOrder, updateAdminOrder } from './src/orders-api.js';
@@ -357,6 +358,7 @@ export default function App() {
   const orders = workflow.orders;
   const [exportHistory, setExportHistory] = useState(() => loadState(STORAGE_KEYS.EXPORTS, DEFAULT_EXPORTS));
   const [isAdminAuth, setIsAdminAuth] = useState(false);
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [authChecking, setAuthChecking] = useState(true);
   const [backendCatalog, setBackendCatalog] = useState([]);
   const [catalogCategories, setCatalogCategories] = useState([]);
@@ -399,8 +401,12 @@ export default function App() {
 
     const checkAdminSession = async () => {
       try {
-        const authenticated = await fetchAdminSession();
-        if (active) setIsAdminAuth(authenticated);
+        const session = await fetchSessionInfo();
+        if (active) {
+          setIsAdminAuth(Boolean(session.authenticated && session.is_staff && !session.must_change_password));
+          setIsSuperAdmin(Boolean(session.is_superuser && !session.must_change_password));
+          if (session.authenticated && session.is_staff && session.must_change_password) setView('password-change');
+        }
       } catch (error) {
         console.error('Error verificando sesión:', error);
 
@@ -893,6 +899,7 @@ export default function App() {
     try {
       await logoutAdmin();
       setIsAdminAuth(false);
+      setIsSuperAdmin(false);
       setView('home');
       setAdminSidebarOpen(false);
       showToast('Sesión cerrada correctamente.');
@@ -900,6 +907,7 @@ export default function App() {
       // Se bloquea el panel localmente aunque el servidor no haya confirmado
       // la revocación; el aviso permite distinguir un fallo de red.
       setIsAdminAuth(false);
+      setIsSuperAdmin(false);
       setView('home');
       setAdminSidebarOpen(false);
       showToast(error.message || 'No se pudo confirmar el cierre de sesión.', 'error');
@@ -925,19 +933,34 @@ export default function App() {
     setMobileMenuOpen(false);
   };
 
+  const acceptSession = (session) => {
+    setAuthChecking(false);
+    setIsSuperAdmin(Boolean(session.is_superuser && !session.must_change_password));
+    setIsAdminAuth(Boolean(session.authenticated && session.is_staff && !session.must_change_password));
+    if (session.must_change_password) {
+      setView('password-change');
+      return;
+    }
+    setView('admin');
+    setAdminTab('resumen');
+    showToast('Bienvenido al panel administrativo de ATA Cocina Oculta.');
+  };
+
+  if (view === 'password-change') {
+    return <RequiredPasswordChange onLogout={handleAdminLogout} onSuccess={async () => {
+      const session = await fetchSessionInfo();
+      if (!session.authenticated || session.must_change_password) throw new Error('No se pudo confirmar la sesión actualizada.');
+      acceptSession(session);
+    }} />;
+  }
+
   // --- RENDER: LOGIN SCREEN ---
   if (view === 'login') {
     return (
       <AdminLoginScreen
         settings={settings}
         onBack={() => setView('home')}
-        onSuccess={() => {
-          setIsAdminAuth(true);
-          setAuthChecking(false);
-          setView('admin');
-          setAdminTab('resumen');
-          showToast('Bienvenido al panel administrativo de ATA Cocina Oculta.');
-        }}
+        onSuccess={acceptSession}
       />
     );
   }
@@ -967,7 +990,8 @@ export default function App() {
               { id: 'inventario', label: 'Inventario', icon: Package },
               { id: 'reportes', label: 'Reportes', icon: BarChart3 },
               { id: 'exportaciones', label: 'Exportaciones', icon: Download },
-              { id: 'configuracion', label: 'Configuración', icon: Settings }
+              { id: 'configuracion', label: 'Configuración', icon: Settings },
+              ...(isSuperAdmin ? [{ id: 'usuarios', label: 'Usuarios y accesos', icon: Users }] : [])
             ].map(item => {
               const Icon = item.icon;
               const active = adminTab === item.id;
@@ -1032,7 +1056,8 @@ export default function App() {
                   { id: 'inventario', label: 'Inventario', icon: Package },
                   { id: 'reportes', label: 'Reportes', icon: BarChart3 },
                   { id: 'exportaciones', label: 'Exportaciones', icon: Download },
-                  { id: 'configuracion', label: 'Configuración', icon: Settings }
+                  { id: 'configuracion', label: 'Configuración', icon: Settings },
+                  ...(isSuperAdmin ? [{ id: 'usuarios', label: 'Usuarios y accesos', icon: Users }] : [])
                 ].map(item => {
                   const Icon = item.icon;
                   return (
@@ -1081,6 +1106,7 @@ export default function App() {
                   {adminTab === 'reportes' && 'Reportes y Analítica'}
                   {adminTab === 'exportaciones' && 'Estudio de Exportación de Menú'}
                   {adminTab === 'configuracion' && 'Configuración del Negocio'}
+                  {adminTab === 'usuarios' && 'Usuarios y accesos'}
                 </h2>
                 <p className="text-xs text-stone-500">{formatDateReadable(todayISO())}</p>
               </div>
@@ -1102,6 +1128,9 @@ export default function App() {
           </header>
 
           <main className="flex-1 p-4 sm:p-6 overflow-y-auto">
+            {adminTab === 'usuarios' && isSuperAdmin && <UsersAdmin onSessionExpired={() => {
+              setIsAdminAuth(false); setIsSuperAdmin(false); setView('login');
+            }} />}
             {adminTab === 'resumen' && (
               <AdminDashboard
                 activeMenu={activeMenu}
@@ -1947,10 +1976,10 @@ function AdminLoginScreen({ settings, onBack, onSuccess }) {
     setLoading(true);
 
     try {
-      await loginAdmin(identifier, password);
+      const session = await loginAdmin(identifier, password);
 
       setPassword('');
-      onSuccess();
+      onSuccess(session);
 
     } catch (err) {
       setError(err.message || 'Ocurrió un error al conectar con el servidor.');
