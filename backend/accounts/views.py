@@ -17,6 +17,7 @@ from .serializers import (
     UserCreateSerializer, UserFieldsSerializer, UserReadSerializer,
 )
 from . import services
+from .login_guard import guarded_login
 
 
 User = get_user_model()
@@ -76,23 +77,22 @@ def login_view(request):
             status=400
         )
 
-    user = authenticate(
-        request,
-        username=identifier,
-        password=password
-    )
-
-    if user is None and "@" in identifier:
-        account = User.objects.filter(email__iexact=identifier).first()
-
+    if "@" in identifier:
+        account = User.objects.filter(email__iexact=identifier).only("username").first()
         if account:
-            user = authenticate(
-                request,
-                username=account.username,
-                password=password
-            )
+            identifier = account.username
 
-    if user is None or not user.is_active or not user.is_staff:
+    def authenticate_admin():
+        user = authenticate(request, username=identifier, password=password)
+        return user if user and user.is_active and user.is_staff else None
+
+    user, retry = guarded_login(request, identifier, authenticate_admin)
+    if retry:
+        response = JsonResponse({"detail": "Demasiados intentos. Espera antes de volver a intentar."}, status=429)
+        response["Retry-After"] = str(retry)
+        return response
+
+    if user is None:
         return JsonResponse(
             {"detail": "Credenciales incorrectas o acceso no autorizado."},
             status=401

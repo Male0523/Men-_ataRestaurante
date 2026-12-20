@@ -12,6 +12,7 @@ from .serializers import (
     OrderSerializer,
     OrderTransitionSerializer,
     PublicOrderCreateSerializer,
+    PublicOrderReceiptSerializer,
 )
 from .services import cancel_delivered_order, create_public_order, edit_order, transition_order
 
@@ -66,7 +67,7 @@ class OrderViewSet(viewsets.GenericViewSet):
         serializer = PublicOrderCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         order, replay = create_public_order(serializer.validated_data)
-        output = OrderSerializer(self.get_queryset().get(pk=order.pk)).data
+        output = PublicOrderReceiptSerializer(order).data
         return Response(output, status=status.HTTP_200_OK if replay else status.HTTP_201_CREATED)
 
     def partial_update(self, request, *args, **kwargs):

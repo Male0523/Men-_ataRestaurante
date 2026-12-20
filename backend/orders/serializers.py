@@ -51,6 +51,24 @@ class OrderItemSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class PublicOrderReceiptItemSerializer(serializers.ModelSerializer):
+    dish_id = serializers.IntegerField(source="dish_id_snapshot", read_only=True)
+
+    class Meta:
+        model = OrderItem
+        fields = ["dish_id", "name", "quantity", "unit_price", "subtotal"]
+        read_only_fields = fields
+
+
+class PublicOrderReceiptSerializer(serializers.ModelSerializer):
+    items = PublicOrderReceiptItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Order
+        fields = ["id", "menu_date", "total", "items"]
+        read_only_fields = fields
+
+
 class OrderHistorySerializer(serializers.ModelSerializer):
     user = serializers.CharField(source="actor.username", read_only=True, allow_null=True)
 

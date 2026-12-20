@@ -9,7 +9,8 @@ from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
 
 from .models import Menu, MenuAuthorizationRequest, MenuHistory, MenuItem
-from .serializers import MenuSerializer
+from .serializers import MenuSerializer, PublicMenuSerializer
+from .public import public_menus
 
 
 def record_menu_event(menu, event_type, **details):
@@ -132,13 +133,8 @@ class MenuViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["get"], url_path="active", permission_classes=[AllowAny])
     def active(self, request):
         self.activate_due_menus()
-        today = timezone.localdate()
-        menu = self.get_queryset().filter(
-            date=today,
-            status=Menu.Status.PUBLISHED,
-            authorized=True,
-        ).order_by("-version").first()
-        return Response({"menu": self.get_serializer(menu).data if menu else None})
+        menu = public_menus().order_by("-version").first()
+        return Response({"menu": PublicMenuSerializer(menu).data if menu else None})
 
     @action(detail=False, methods=["get"], url_path=r"versions/(?P<menu_date>\d{4}-\d{2}-\d{2})")
     def versions(self, request, menu_date=None):

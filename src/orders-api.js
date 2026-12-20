@@ -135,7 +135,18 @@ export async function createPublicOrder(input, fetchImpl = fetch) {
     headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
     body: JSON.stringify(payload),
   }, fetchImpl);
-  return mapApiOrder(order);
+  // The public receipt excludes personal and administrative data. Delivery details
+  // for WhatsApp come from the form that was just submitted.
+  return mapApiOrder({
+    ...order,
+    client_key: input.clientKey, menu_id: menuId, menu_version: input.menuVersion,
+    customer_name: input.customerName, phone: input.phone, delivery_address: input.address,
+    notes: input.notes || '',
+    items: (order.items || []).map((item) => ({
+      ...item, qty: item.quantity ?? item.qty, price: item.unit_price ?? item.price,
+      notes: input.items.find((row) => Number(String(row.dishId).replace(/^db-dish-/, '')) === Number(item.dish_id))?.notes || '',
+    })),
+  });
 }
 
 async function postAdminAction(url, payload, fetchImpl = fetch) {

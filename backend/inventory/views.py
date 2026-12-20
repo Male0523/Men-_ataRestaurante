@@ -7,6 +7,7 @@ from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
 
 from orders.models import Order, OrderItem
+from menus.public import public_menus
 from .models import DailyInventory, InventoryDay, InventoryMovement
 from .serializers import (
     InventoryAdjustmentSerializer, InventoryMovementSerializer, ManualSaleSerializer,
@@ -14,7 +15,7 @@ from .serializers import (
     ReservationActionSerializer,
 )
 from .services import (
-    _select_menu, adjust_balance, balance_data, cancel_manual_reservation, complete_manual_reservation,
+    adjust_balance, balance_data, cancel_manual_reservation, complete_manual_reservation,
     ensure_inventory_day, reserve_manually,
 )
 from .services import record_manual_sale
@@ -70,7 +71,7 @@ class PublicInventoryAvailabilityView(APIView):
         requested = request.query_params.get("date")
         if requested and requested != day.isoformat():
             return Response({"date": day, "balances": []})
-        menu = _select_menu(day)
+        menu = public_menus().order_by("-version").first()
         if menu is None:
             return Response({"date": day, "balances": []})
         inventory_day = InventoryDay.objects.filter(date=day).first()

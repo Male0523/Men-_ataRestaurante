@@ -12,7 +12,9 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 
 from pathlib import Path
 import os
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -23,12 +25,27 @@ load_dotenv(BASE_DIR / '.env')
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
+def env_bool(name, default=False):
+    value = os.getenv(name, str(default)).lower()
+    if value not in ('true', 'false'):
+        raise ImproperlyConfigured(f'{name} debe ser True o False.')
+    return value == 'true'
+
+
+def env_list(name, default=''):
+    return [value.strip() for value in os.getenv(name, default).split(',') if value.strip()]
+
+
+DJANGO_ENV = os.getenv('DJANGO_ENV', 'development')
+if DJANGO_ENV not in ('development', 'production', 'test'):
+    raise ImproperlyConfigured('DJANGO_ENV no es válido.')
+PRODUCTION = DJANGO_ENV == 'production'
 SECRET_KEY = os.getenv('SECRET_KEY')
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
+DEBUG = env_bool('DEBUG', False)
 
-ALLOWED_HOSTS = ['localhost', '127.0.0.1']
+ALLOWED_HOSTS = env_list('ALLOWED_HOSTS', '' if PRODUCTION else 'localhost,127.0.0.1')
 
 
 # Application definition
@@ -147,15 +164,41 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 
 # Frontend ATA durante desarrollo
-CORS_ALLOWED_ORIGINS = [
-    "http://localhost:5173",
-    "http://localhost:5174",
-]
+_local_origins = '' if PRODUCTION else 'http://localhost:5173,http://localhost:5174'
+CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS', _local_origins)
+CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS', _local_origins)
+SESSION_COOKIE_SECURE = env_bool('SESSION_COOKIE_SECURE', PRODUCTION)
+SESSION_COOKIE_HTTPONLY = env_bool('SESSION_COOKIE_HTTPONLY', True)
+SESSION_COOKIE_SAMESITE = os.getenv('SESSION_COOKIE_SAMESITE', 'Lax')
+CSRF_COOKIE_SECURE = env_bool('CSRF_COOKIE_SECURE', PRODUCTION)
+CSRF_COOKIE_SAMESITE = os.getenv('CSRF_COOKIE_SAMESITE', 'Lax')
+if SESSION_COOKIE_SAMESITE not in ('Lax', 'Strict') or CSRF_COOKIE_SAMESITE not in ('Lax', 'Strict'):
+    raise ImproperlyConfigured('Las cookies deben usar SameSite Lax o Strict.')
+TRUST_PROXY_SSL_HEADER = env_bool('TRUST_PROXY_SSL_HEADER', False)
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https') if TRUST_PROXY_SSL_HEADER else None
+SECURE_SSL_REDIRECT = env_bool('SECURE_SSL_REDIRECT', PRODUCTION)
+SECURE_HSTS_SECONDS = int(os.getenv('SECURE_HSTS_SECONDS', '0'))
+SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool('SECURE_HSTS_INCLUDE_SUBDOMAINS', False)
+SECURE_HSTS_PRELOAD = env_bool('SECURE_HSTS_PRELOAD', False)
+LOGIN_TRUSTED_PROXY_HOPS = int(os.getenv('LOGIN_TRUSTED_PROXY_HOPS', '0'))
+if LOGIN_TRUSTED_PROXY_HOPS < 0 or SECURE_HSTS_SECONDS < 0:
+    raise ImproperlyConfigured('Los valores de proxy y HSTS deben ser no negativos.')
 
-CSRF_TRUSTED_ORIGINS = [
-    "http://localhost:5173",
-    "http://localhost:5174",
-]
+if PRODUCTION:
+    if not SECRET_KEY or len(SECRET_KEY) < 50 or len(set(SECRET_KEY)) < 5 or SECRET_KEY.startswith('django-insecure-'):
+        raise ImproperlyConfigured('Producción requiere una SECRET_KEY fuerte.')
+    if DEBUG or not ALLOWED_HOSTS or '*' in ALLOWED_HOSTS or not CSRF_TRUSTED_ORIGINS:
+        raise ImproperlyConfigured('Producción requiere DEBUG=False, hosts explícitos y orígenes CSRF.')
+    for origin in CSRF_TRUSTED_ORIGINS + CORS_ALLOWED_ORIGINS:
+        parsed = urlsplit(origin)
+        if parsed.scheme != 'https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or '*' in origin:
+            raise ImproperlyConfigured('Los orígenes de producción deben ser orígenes HTTPS explícitos.')
+    if not SESSION_COOKIE_SECURE or not CSRF_COOKIE_SECURE or not SESSION_COOKIE_HTTPONLY:
+        raise ImproperlyConfigured('Producción requiere cookies seguras.')
+    if SECURE_SSL_REDIRECT and not TRUST_PROXY_SSL_HEADER:
+        raise ImproperlyConfigured('Verifica el proxy TLS y configura TRUST_PROXY_SSL_HEADER antes de activar la redirección.')
+    if not all(os.getenv(key) for key in ('DB_NAME', 'DB_USER', 'DB_PASSWORD', 'DB_HOST', 'DB_PORT')):
+        raise ImproperlyConfigured('Producción requiere configuración PostgreSQL explícita.')
 
 # Modelo de usuario personalizado de ATA
 AUTH_USER_MODEL = 'accounts.User'

@@ -67,7 +67,7 @@ class OrderApiTests(TestCase):
         self.assertEqual(order.total, Decimal("52000.00"))
         self.assertEqual(order.items.get().unit_price, Decimal("26000.00"))
         self.assertEqual(response.json()["items"][0]["name"], "Risotto snapshot")
-        self.assertEqual(response.json()["items"][0]["price"], "26000.00")
+        self.assertEqual(response.json()["items"][0]["unit_price"], "26000.00")
         self.assertTrue(OrderHistory.objects.filter(order=order, event_type="Pedido creado").exists())
 
     def test_public_order_checks_stock_and_counts_existing_pending_orders(self):
@@ -107,6 +107,18 @@ class OrderApiTests(TestCase):
         self.assertEqual(first.json()["id"], second.json()["id"])
         self.assertEqual(Order.objects.count(), 1)
         self.assertEqual(OrderItem.objects.count(), 1)
+
+    def test_public_receipt_and_replay_do_not_expose_private_data(self):
+        payload = self.payload()
+        first = self.create_order(payload)
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(set(first.json()), {"id", "menu_date", "total", "items"})
+        self.assertEqual(set(first.json()["items"][0]), {"dish_id", "name", "quantity", "unit_price", "subtotal"})
+        replay = self.create_order(payload)
+        self.assertEqual(replay.json(), first.json())
+        changed = self.create_order({**payload, "customer_name": "Otro cliente"})
+        self.assertEqual(changed.status_code, 409)
+        self.assertEqual(Order.objects.count(), 1)
 
     def test_catalog_or_menu_changes_do_not_rewrite_order_snapshots(self):
         response = self.create_order()

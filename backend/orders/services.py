@@ -5,9 +5,10 @@ from uuid import uuid4
 from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, ValidationError
 
 from menus.models import Menu, MenuItem
+from menus.public import public_menus
 from .models import Order, OrderHistory, OrderItem
 from inventory.models import DailyInventory, InventoryDay
 from inventory.services import balance_data, deliver_order, release_order, reserve_order, reverse_manual_order_sale, reverse_order_sale
@@ -29,15 +30,32 @@ def record_order_event(order, event_type, actor=None, old_status="", new_status=
     )
 
 
+class IdempotencyConflict(APIException):
+    status_code = 409
+    default_detail = "No se puede reutilizar esta clave para el pedido solicitado."
+
+
+def validate_replay(order, data):
+    # A key alone must never disclose another customer's receipt.
+    expected_items = sorted((i["dish_id"], i["quantity"], i.get("notes", "")) for i in data["items"])
+    stored_items = sorted((i.dish_id_snapshot, i.quantity, i.notes) for i in order.items.all())
+    if (order.origin != Order.Origin.PUBLIC or order.menu_id != data["menu_id"] or
+            order.menu_version != data["menu_version"] or order.customer_name != data["customer_name"] or
+            order.phone != data["phone"] or order.delivery_address != data["delivery_address"] or
+            order.notes != data.get("notes", "") or stored_items != expected_items):
+        raise IdempotencyConflict()
+    return order
+
+
 def _create_public_order(data):
     with transaction.atomic():
         # Return an earlier committed order for client retries after a lost response.
         previous = Order.objects.select_for_update().filter(client_key=data["client_key"]).first()
         if previous:
-            return previous, True
+            return validate_replay(previous, data), True
 
         today = timezone.localdate()
-        menu = Menu.objects.select_for_update().filter(
+        menu = public_menus().select_for_update().filter(
             pk=data["menu_id"], date=today, version=data["menu_version"],
             status=Menu.Status.PUBLISHED, authorized=True,
         ).first()
@@ -115,7 +133,7 @@ def create_public_order(data):
         # A concurrent request with the same idempotency key may win the unique insert.
         existing = Order.objects.filter(client_key=data["client_key"]).first()
         if existing:
-            return existing, True
+            return validate_replay(existing, data), True
         raise
 
 

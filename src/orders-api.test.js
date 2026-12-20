@@ -66,6 +66,23 @@ test('public creation sends only menu, item IDs, and quantities; server response
   assert.equal(order.total, 50000);
 });
 
+test('public receipt builds WhatsApp from submitted details without requiring private server fields', async () => {
+  const fetchStub = async (url) => url === '/api/auth/csrf/'
+    ? response({ csrfToken: 'csrf-test' })
+    : response({ id: 'ORD-RECEIPT', menu_date: '2026-12-22', total: '50000.00',
+      items: [{ dish_id: 8, name: 'Risotto', quantity: 2, unit_price: '25000.00', subtotal: '50000.00' }] }, 201);
+  const order = await createPublicOrder({
+    clientKey: 'key-1', menuId: 'db-menu-3', menuVersion: 2, customerName: 'Cliente ficticio',
+    phone: '12025550100', address: 'Dirección de prueba', notes: '',
+    items: [{ dishId: 'db-dish-8', qty: 2, notes: 'Sin sal' }],
+  }, fetchStub);
+  assert.equal(order.history.length, 0);
+  assert.equal(order.items[0].price, 25000);
+  assert.equal(order.items[0].notes, 'Sin sal');
+  const url = buildWhatsAppOrderUrl(order, 'ATA', '12025550199', (date) => date, String);
+  assert.match(decodeURIComponent(url), /Cliente ficticio/);
+});
+
 test('admin list filter is encoded and session cookies are included', async () => {
   const rows = await fetchAdminOrders('En preparación', async (url, options) => {
     assert.equal(url, '/api/orders/?status=En%20preparaci%C3%B3n');

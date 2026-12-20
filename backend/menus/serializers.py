@@ -46,6 +46,28 @@ class MenuHistorySerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class PublicMenuItemSerializer(serializers.ModelSerializer):
+    dish_id = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = MenuItem
+        fields = ["dish_id", "position", "name", "description", "price", "image", "image_position", "is_special", "is_active", "menu_available"]
+        read_only_fields = fields
+
+
+class PublicMenuSerializer(serializers.ModelSerializer):
+    items = serializers.SerializerMethodField()
+    menu_date_id = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = Menu
+        fields = ["id", "menu_date_id", "date", "version", "title", "notes", "status", "authorized", "items"]
+        read_only_fields = fields
+
+    def get_items(self, menu):
+        return PublicMenuItemSerializer(menu.items.filter(is_active=True, menu_available=True), many=True).data
+
+
 class MenuSerializer(serializers.ModelSerializer):
     items = MenuItemSerializer(many=True, required=True)
     authorization_requests = MenuAuthorizationRequestSerializer(many=True, read_only=True)

@@ -1,0 +1,11 @@
+# Seguridad de producción
+
+La aplicación conserva el modo de desarrollo por defecto. Para producción configura `DJANGO_ENV=production`, `DEBUG=False`, una `SECRET_KEY` aleatoria fuerte y `ALLOWED_HOSTS` con el host de Render. Define `CSRF_TRUSTED_ORIGINS` con el origen HTTPS exacto de Vercel. `CORS_ALLOWED_ORIGINS` puede quedar vacío si el navegador usa el proxy del mismo origen. Las listas se separan por comas, sin rutas ni barras finales. Configura `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST` y `DB_PORT` mediante el gestor de secretos del proveedor.
+
+El proxy de Vercel debe reenviar `/api/` al backend conservando ruta, método, cookies y encabezados CSRF. Verifica también `/media/` si las imágenes se sirven desde allí. La URL concreta del backend se configura cuando exista el servicio. Comprueba cookies y CSRF en el dominio final antes de habilitar tráfico.
+
+Render termina TLS en su proxy y documenta `X-Forwarded-Proto` para el esquema. Tras verificar que el servicio solo acepta ese encabezado desde la infraestructura confiable, activa `TRUST_PROXY_SSL_HEADER=True`. Las cookies seguras y la redirección HTTPS se activan por defecto en producción. HSTS comienza en cero. Aumenta `SECURE_HSTS_SECONDS` gradualmente después de verificar HTTPS y deja subdominios y preload desactivados hasta revisar su alcance.
+
+El límite de acceso se guarda en PostgreSQL y utiliza claves HMAC para IP y cuenta. Aplica esperas progresivas y expira la ventana a los 15 minutos. Ejecuta las migraciones antes de iniciar la nueva versión. Por defecto se usa `REMOTE_ADDR` y se ignora `X-Forwarded-For`. Detrás de Vercel y Render, verifica la cadena real y que el último proxy confiable sobrescriba o añada las direcciones de forma verificable antes de configurar `LOGIN_TRUSTED_PROXY_HOPS`. El valor cuenta desde la derecha de `X-Forwarded-For`. Una cadena incorrecta permite suplantación o agrupa clientes bajo una misma IP. Considera también límites en el borde para tráfico automatizado.
+
+Los eventos `accounts.security` registran fallos y bloqueos sin identificadores ni contraseñas. Supervisa sus tasas. Los buckets antiguos se eliminan oportunistamente. Los pedidos públicos devuelven un comprobante mínimo y los reintentos requieren los mismos datos originales. Si un pedido fue editado, un reintento con sus datos anteriores devuelve conflicto.
