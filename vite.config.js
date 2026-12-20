@@ -4,6 +4,8 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Keep local environment files out of the frontend build.
+  envDir: false,
 
   server: {
     proxy: {

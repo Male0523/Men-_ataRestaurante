@@ -11,7 +11,7 @@ import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip,
   CartesianGrid, AreaChart, Area, PieChart, Pie, Cell
 } from 'recharts';
-import { exportReportExcel, exportReportPdf, formatPeriodLabel, getPeriodBounds } from './src/reporting.js';
+import { buildReportJson, exportReportExcel, exportReportPdf, formatPeriodLabel, getPeriodBounds } from './src/reporting.js';
 import { fetchDashboardReport, fetchSalesReport } from './src/reports-api.js';
 import { fetchAdminSession, fetchSessionInfo, loginAdmin, logoutAdmin } from './src/auth.js';
 import { RequiredPasswordChange, UsersAdmin } from './src/UsersAdmin.jsx';
@@ -3283,22 +3283,7 @@ function AdminReports({ settings, showToast }) {
       if (format === 'pdf') exportReportPdf(report, settings);
       if (format === 'excel') await exportReportExcel(report, settings);
       if (format === 'json') {
-        const payload = {
-          generatedAt: new Date().toISOString(),
-          businessName: settings.businessName,
-          period: { start: report.start, end: report.end },
-          dataSource: report.sourceLabel,
-          deliveredCount: report.deliveredCount,
-          revenueCOP: report.revenue,
-          averageTicketCOP: report.averageTicket,
-          portionsSold: report.portionsSold,
-          products: report.products,
-          salesByDate: report.dailySales,
-          costsCOP: report.costs,
-          expensesCOP: report.expenses,
-          profitCOP: report.profit,
-          inventory: report.inventory
-        };
+        const payload = buildReportJson(report, settings);
         const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
         const anchor = document.createElement('a');
         anchor.href = url;

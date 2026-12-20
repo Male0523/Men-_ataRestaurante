@@ -35,6 +35,22 @@ test('proxy rejects invalid origins and handles upstream failures without detail
   assert.equal((await proxyBackend(request, 'https://backend.example', async () => { throw Error('private'); })).status, 502);
 });
 
+test('proxy preserves multipart uploads and rate-limit responses', async () => {
+  const form = new FormData();
+  form.append('name', 'Plato de prueba');
+  form.append('image', new Blob([new Uint8Array([0, 1, 2, 255])], { type: 'image/png' }), 'test.png');
+  const request = new Request('https://frontend.example/api/catalog/dishes/', { method: 'POST', body: form });
+  const response = await proxyBackend(request, 'https://backend.example', async (_url, options) => {
+    assert.match(options.headers.get('content-type'), /^multipart\/form-data; boundary=/);
+    const received = await new Response(options.body, { headers: options.headers }).formData();
+    assert.equal(received.get('name'), 'Plato de prueba');
+    assert.deepEqual([...new Uint8Array(await received.get('image').arrayBuffer())], [0, 1, 2, 255]);
+    return Response.json({ detail: 'Espere antes de reintentar.' }, { status: 429, headers: { 'retry-after': '60' } });
+  });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '60');
+});
+
 test('legacy media maps to the backend and API redirects stay same-origin', async () => {
   const request = new Request('https://frontend.example/api/__legacy_media/dishes/a.jpg');
   const response = await proxyBackend(request, 'https://backend.example', async (url) => {

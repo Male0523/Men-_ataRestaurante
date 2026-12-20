@@ -212,6 +212,18 @@ function drawSalesChart(doc, rows, startY) {
   return baseY + 13;
 }
 
+export function buildReportJson(report, settings = {}, generatedAt = new Date().toISOString()) {
+  return {
+    generatedAt, businessName: settings.businessName,
+    period: { start: report.start, end: report.end }, dataSource: report.sourceLabel,
+    deliveredCount: report.deliveredCount, revenueCOP: report.revenue,
+    averageTicketCOP: report.averageTicket, portionsSold: report.portionsSold,
+    products: report.products, salesByDate: report.dailySales,
+    costsCOP: report.costs, expensesCOP: report.expenses, profitCOP: report.profit,
+    inventory: report.inventory,
+  };
+}
+
 export function exportReportPdf(report, settings = {}) {
   if (!report.validRange) throw new Error('Selecciona un rango de fechas válido.');
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });

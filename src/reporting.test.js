@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildReportData, exportReportExcel, exportReportPdf, getPeriodBounds, isDemoOrder } from './reporting.js';
+import { buildReportData, buildReportJson, exportReportExcel, exportReportPdf, getPeriodBounds, isDemoOrder } from './reporting.js';
 
 const today = new Date(2026, 11, 17, 12);
 
@@ -112,4 +112,15 @@ test('la exportación PDF genera un documento válido para el mismo periodo', as
   const doc = exportReportPdf(report, { businessName: 'ATA Cocina Oculta' });
   assert.equal(doc.getNumberOfPages() > 0, true);
   assert.equal(new TextDecoder().decode(new Uint8Array(doc.output('arraybuffer')).slice(0, 4)), '%PDF');
+});
+
+test('JSON conserva el periodo y los totales del reporte sin inventar costos', () => {
+  const report = buildReportData(orders, { start: '2026-12-14', end: '2026-12-17' });
+  const json = JSON.parse(JSON.stringify(buildReportJson(report, { businessName: 'ATA Cocina Oculta' }, '2026-12-18T00:00:00Z')));
+  assert.deepEqual(json.period, { start: report.start, end: report.end });
+  assert.equal(json.revenueCOP, report.revenue);
+  assert.equal(json.deliveredCount, report.deliveredCount);
+  assert.deepEqual(json.products, report.products);
+  assert.equal(json.costsCOP, report.costs);
+  assert.equal(json.profitCOP, report.profit);
 });

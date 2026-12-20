@@ -1,5 +1,5 @@
 const requestHeaders = ['accept', 'content-type', 'cookie', 'origin', 'x-csrftoken', 'x-requested-with'];
-const responseHeaders = ['content-type', 'content-disposition', 'location', 'vary'];
+const responseHeaders = ['content-type', 'content-disposition', 'location', 'vary', 'retry-after'];
 
 export function backendOrigin(value) {
   const url = new URL(value);
