@@ -38,6 +38,13 @@ test('los pedidos de demostración permanecen separados de los registrados', () 
   assert.equal(isDemoOrder(orders[1]), false);
 });
 
+test('las identidades de ejemplo se reconocen sin clasificar coincidencias parciales', () => {
+  const example = { id: 'ORD-1041', customerName: 'Cliente de ejemplo Uno', phone: '12025550100' };
+  assert.equal(isDemoOrder(example), true);
+  assert.equal(isDemoOrder({ ...example, phone: '12025550101' }), false);
+  assert.equal(isDemoOrder({ ...example, id: 'ORD-9999' }), false);
+});
+
 test('un periodo sin ventas devuelve indicadores en cero sin costos ni utilidad inventados', () => {
   const report = buildReportData(orders, { start: '2026-12-10', end: '2026-12-12' });
   assert.equal(report.validRange, true);
@@ -88,8 +95,10 @@ test('la exportación Excel produce hojas, fórmulas y totales filtrados', async
       'Resumen general', 'Pedidos', 'Productos vendidos', 'Ventas por fecha'
     ]);
     assert.equal(workbook.getWorksheet('Resumen general').getCell('B5').value.result, 1);
+    assert.match(workbook.getWorksheet('Resumen general').getCell('B5').value.formula, /Pedidos!C2:C/);
     assert.equal(workbook.getWorksheet('Resumen general').getCell('B6').value.result, 30000);
-    assert.equal(workbook.getWorksheet('Pedidos').getRow(2).getCell(7).value, 30000);
+    assert.equal(workbook.getWorksheet('Pedidos').getRow(2).getCell(6).value, 30000);
+    assert.equal(workbook.getWorksheet('Pedidos').getRow(2).getCell(3).value, 'Entregado');
   } finally {
     globalThis.document = originalDocument;
     globalThis.window = originalWindow;

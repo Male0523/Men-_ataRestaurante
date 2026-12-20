@@ -18,28 +18,50 @@ const safeAmount = (value) => Number.isFinite(Number(value)) ? Number(value) : 0
 const hasAmount = (value) => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
 
 const DEMO_ORDER_IDENTITIES = [
-  ['ORD-1041', 'Carolina Mendoza', '3014456677'],
-  ['ORD-1042', 'Andrés Felipe Gómez', '3107891122'],
-  ['ORD-1043', 'Valeria Ruiz', '3152239988'],
-  ['ORD-1044', 'Mateo Bermúdez', '3008876543']
+  ['ORD-1041', 'Cliente de ejemplo Uno', '12025550100'],
+  ['ORD-1042', 'Cliente de ejemplo Dos', '12025550101'],
+  ['ORD-1043', 'Cliente de ejemplo Tres', '12025550102'],
+  ['ORD-1044', 'Cliente de ejemplo Cuatro', '12025550103']
 ];
+
+// Recognize previously stored demo orders without retaining their contact details.
+const LEGACY_DEMO_FINGERPRINTS = new Set([
+  '0f661915a895dad1', '2817340ce16541ae', '8bdbceffd3f70c91', 'ca470655331f97a1'
+]);
+
+function demoFingerprint(id, name, phone) {
+  let hash = 14695981039346656037n;
+  for (const character of JSON.stringify([id, name, phone])) {
+    hash ^= BigInt(character.codePointAt(0));
+    hash = BigInt.asUintN(64, hash * 1099511628211n);
+  }
+  return hash.toString(16).padStart(16, '0');
+}
 
 export function isDemoOrder(order) {
   if (order?.isDemo === true) return true;
-  return DEMO_ORDER_IDENTITIES.some(([id, name, phone]) =>
+  if (!order?.id || !order.customerName || !order.phone) return false;
+  if (DEMO_ORDER_IDENTITIES.some(([id, name, phone]) =>
     order?.id === id && order?.customerName === name && order?.phone === phone
-  );
+  )) return true;
+  return LEGACY_DEMO_FINGERPRINTS.has(demoFingerprint(order.id, order.customerName, order.phone));
 }
 
 export function getPeriodBounds(period, customStart, customEnd, now = new Date()) {
-  const today = localISO(now);
+  const reference = new Date(now);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(reference);
+  const bogotaToday = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  const todayDate = new Date(Number(bogotaToday.year), Number(bogotaToday.month) - 1, Number(bogotaToday.day));
+  const today = localISO(todayDate);
   if (period === 'dia') return { start: today, end: today };
   if (period === 'semana') {
-    const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const monday = new Date(todayDate);
     monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
     return { start: localISO(monday), end: today };
   }
-  if (period === 'mes') return { start: localISO(new Date(now.getFullYear(), now.getMonth(), 1)), end: today };
+  if (period === 'mes') return { start: localISO(new Date(todayDate.getFullYear(), todayDate.getMonth(), 1)), end: today };
   return { start: customStart, end: customEnd };
 }
 
@@ -225,6 +247,15 @@ export function exportReportPdf(report, settings = {}) {
     ['Ticket promedio', money(report.averageTicket)],
     ['Porciones vendidas', String(report.portionsSold)]
   ];
+  if (report.inventory) {
+    summaryRows.push(
+      ['Inventario preparado (suma de jornadas)', String(report.inventory.prepared)],
+      ['Inventario disponible (suma de jornadas)', String(report.inventory.available)],
+      ['Inventario reservado (suma de jornadas)', String(report.inventory.reserved)],
+      ['Inventario vendido (suma de jornadas)', String(report.inventory.sold)],
+      ['Mermas (suma de jornadas)', String(report.inventory.waste)]
+    );
+  }
   if (report.financeComplete) {
     summaryRows.push(['Costos registrados', money(report.costs)], ['Gastos registrados', money(report.expenses)], ['Utilidad calculada', money(report.profit)]);
   }
@@ -335,24 +366,23 @@ export async function exportReportExcel(report, settings = {}) {
   ]);
 
   const ordersSheet = workbook.addWorksheet('Pedidos');
-  prepareSheet(ordersSheet, ['Pedido', 'Fecha', 'Cliente', 'Estado', 'Tipo de dato', 'Productos', 'Total (COP)'], [17, 14, 28, 25, 30, 55, 18]);
+  prepareSheet(ordersSheet, ['Pedido', 'Fecha de entrega', 'Estado', 'Origen', 'Productos vendidos', 'Total (COP)'], [20, 18, 24, 14, 60, 20]);
   report.periodOrders.forEach((order) => {
     const row = ordersSheet.addRow([
       order.id,
       parseLocalISO(orderDate(order)),
-      order.customerName || '',
       order.status || '',
-      isDemoOrder(order) ? 'Demostración' : 'Registrado',
+      order.origin || 'public',
       (order.items || []).map((item) => `${item.qty} × ${item.name}`).join(' | '),
       Math.max(0, safeAmount(order.total))
     ]);
     row.getCell(2).numFmt = 'dd/mm/yyyy';
-    row.getCell(7).numFmt = '"$"#,##0';
+    row.getCell(6).numFmt = '"$"#,##0';
   });
 
   const ordersEnd = Math.max(ordersSheet.rowCount, 2);
-  setFormula(summary.getCell('B5'), `COUNTIF(Pedidos!D2:D${ordersEnd},"Entregado")`, report.deliveredCount);
-  setFormula(summary.getCell('B6'), `SUMIFS(Pedidos!G2:G${ordersEnd},Pedidos!D2:D${ordersEnd},"Entregado")`, report.revenue);
+  setFormula(summary.getCell('B5'), `COUNTIF(Pedidos!C2:C${ordersEnd},"Entregado")`, report.deliveredCount);
+  setFormula(summary.getCell('B6'), `SUMIFS(Pedidos!F2:F${ordersEnd},Pedidos!C2:C${ordersEnd},"Entregado")`, report.revenue);
   setFormula(summary.getCell('B7'), '=IF(B5=0,0,B6/B5)', report.averageTicket);
   summary.getCell('B6').numFmt = '"$"#,##0';
   summary.getCell('B7').numFmt = '"$"#,##0';
@@ -374,8 +404,8 @@ export async function exportReportExcel(report, settings = {}) {
     const rowNumber = index + 2;
     const row = dailySheet.addRow([parseLocalISO(day.date), null, null]);
     row.getCell(1).numFmt = 'dd/mm/yyyy';
-    setFormula(row.getCell(2), `COUNTIFS(Pedidos!B2:B${ordersEnd},A${rowNumber},Pedidos!D2:D${ordersEnd},"Entregado")`, day.orders);
-    setFormula(row.getCell(3), `SUMIFS(Pedidos!G2:G${ordersEnd},Pedidos!B2:B${ordersEnd},A${rowNumber},Pedidos!D2:D${ordersEnd},"Entregado")`, day.revenue);
+    setFormula(row.getCell(2), `COUNTIFS(Pedidos!B2:B${ordersEnd},A${rowNumber},Pedidos!C2:C${ordersEnd},"Entregado")`, day.orders);
+    setFormula(row.getCell(3), `SUMIFS(Pedidos!F2:F${ordersEnd},Pedidos!B2:B${ordersEnd},A${rowNumber},Pedidos!C2:C${ordersEnd},"Entregado")`, day.revenue);
     row.getCell(3).numFmt = '"$"#,##0';
   });
 
@@ -404,6 +434,15 @@ export async function exportReportExcel(report, settings = {}) {
   } else {
     summary.addRow(['Costos y gastos', 'No disponibles; no se inventan valores']);
     summary.addRow(['Utilidad', 'No calculada']);
+  }
+
+  if (report.inventory) {
+    const inventorySheet = workbook.addWorksheet('Resumen de inventario');
+    prepareSheet(inventorySheet, ['Indicador', 'Porciones', 'Jornadas con datos', 'Período'], [38, 18, 23, 32]);
+    [
+      ['Preparadas', report.inventory.prepared], ['Disponibles', report.inventory.available],
+      ['Reservadas', report.inventory.reserved], ['Vendidas', report.inventory.sold], ['Merma', report.inventory.waste],
+    ].forEach(([label, amount]) => inventorySheet.addRow([label, amount, report.inventory.days_with_data || 0, formatPeriodLabel(report)]));
   }
 
   summary.getColumn(1).width = 37;

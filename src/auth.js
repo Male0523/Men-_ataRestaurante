@@ -1,0 +1,74 @@
+async function readJson(response) {
+  try {
+    return await response.json();
+  } catch {
+    return {};
+  }
+}
+
+export async function fetchCsrfToken(fetchImpl = fetch) {
+  const response = await fetchImpl('/api/auth/csrf/', {
+    method: 'GET',
+    credentials: 'include',
+  });
+
+  if (!response.ok) {
+    throw new Error('No fue posible preparar la autenticación.');
+  }
+
+  const data = await readJson(response);
+  if (!data.csrfToken) {
+    throw new Error('El servidor no proporcionó un token de seguridad.');
+  }
+  return data.csrfToken;
+}
+
+export async function fetchAdminSession(fetchImpl = fetch) {
+  const response = await fetchImpl('/api/auth/session/', {
+    method: 'GET',
+    credentials: 'include',
+  });
+
+  if (!response.ok) {
+    throw new Error('No se pudo verificar la sesión.');
+  }
+
+  const data = await readJson(response);
+  return Boolean(data.authenticated && data.is_staff);
+}
+
+export async function loginAdmin(identifier, password, fetchImpl = fetch) {
+  const csrfToken = await fetchCsrfToken(fetchImpl);
+  const response = await fetchImpl('/api/auth/login/', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CSRFToken': csrfToken,
+    },
+    body: JSON.stringify({ username: identifier.trim(), password }),
+  });
+  const data = await readJson(response);
+
+  if (!response.ok) {
+    throw new Error(data.detail || data.error || 'No fue posible iniciar sesión.');
+  }
+  if (!data.authenticated || !data.is_staff) {
+    throw new Error('Esta cuenta no tiene permisos de administrador.');
+  }
+  return data;
+}
+
+export async function logoutAdmin(fetchImpl = fetch) {
+  const csrfToken = await fetchCsrfToken(fetchImpl);
+  const response = await fetchImpl('/api/auth/logout/', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'X-CSRFToken': csrfToken },
+  });
+  const data = await readJson(response);
+
+  if (!response.ok || data.authenticated !== false) {
+    throw new Error(data.detail || 'El servidor no confirmó el cierre de sesión.');
+  }
+}

@@ -19,7 +19,7 @@ function fixture() {
 }
 
 function order(qty = 2, id = 'ORDER-1') {
-  return { id, date: TODAY, customerName: 'Cliente', phone: '3000000000', address: 'Dirección', notes: '', items: [{ dishId: 'dish-1', name: 'Pollo', price: 12000, qty, notes: '' }] };
+  return { id, date: TODAY, customerName: 'Cliente de ejemplo', phone: '12025550100', address: 'Dirección de ejemplo', notes: '', items: [{ dishId: 'dish-1', name: 'Pollo', price: 12000, qty, notes: '' }] };
 }
 
 function placed(qty = 2, id = 'ORDER-1') {

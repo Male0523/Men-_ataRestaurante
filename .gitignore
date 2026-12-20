@@ -5,3 +5,17 @@ dist/
 !.env.example
 .DS_Store
 Thumbs.db
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.venv/
+# Django
+db.sqlite3
+media/
+staticfiles/
+# Copias de seguridad
+*.backup
+*.bak
