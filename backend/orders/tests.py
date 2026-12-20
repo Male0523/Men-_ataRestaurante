@@ -70,6 +70,12 @@ class OrderApiTests(TestCase):
         self.assertEqual(response.json()["items"][0]["unit_price"], "26000.00")
         self.assertTrue(OrderHistory.objects.filter(order=order, event_type="Pedido creado").exists())
 
+    def test_public_order_requires_csrf_even_without_a_session(self):
+        client = Client(enforce_csrf_checks=True)
+        response = client.post(reverse("order-list"), self.payload(), content_type="application/json")
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(Order.objects.exists())
+
     def test_public_order_checks_stock_and_counts_existing_pending_orders(self):
         DailyInventory.objects.filter(day__date=self.menu.date, dish=self.dish).update(prepared=3)
         first = self.create_order(self.payload(items=[{"dish_id": self.dish.pk, "quantity": 2}]))

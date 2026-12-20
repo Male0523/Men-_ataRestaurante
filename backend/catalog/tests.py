@@ -1,12 +1,14 @@
 import io
 import json
 import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from PIL import Image
+from boto3.exceptions import S3UploadFailedError
 
 from accounts.models import User
 from .models import Category, Dish
@@ -155,6 +157,16 @@ class CatalogApiTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertFalse(Dish.objects.filter(name="Imagen inválida").exists())
+
+    def test_storage_failure_returns_safe_error_without_creating_dish(self):
+        self.login_admin()
+        with patch('catalog.serializers.DishSerializer.create', side_effect=S3UploadFailedError('private endpoint')):
+            response = self.client.post(reverse('dish-list'), data=json.dumps({
+                'name': 'Plato fallido', 'price': '10000', 'category': self.lunch.pk,
+            }), content_type='application/json')
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn('private endpoint', response.content.decode())
+        self.assertFalse(Dish.objects.filter(name='Plato fallido').exists())
 
     def test_catalog_writes_require_admin_session(self):
         payload = json.dumps({"name": "No autorizado", "price": "18000", "category": self.lunch.pk})

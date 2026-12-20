@@ -14,7 +14,6 @@ urlpatterns = [
     path("api/", include("inventory.urls")),
     path("api/", include("reports.urls")),
     path("api/auth/", include("accounts.urls")),
-    path("api-auth/", include("rest_framework.urls")),
 ]
 
 if settings.PRODUCTION:

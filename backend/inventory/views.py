@@ -3,7 +3,7 @@ from django.db.models import Sum
 from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.exceptions import NotFound
 from rest_framework.response import Response
-from rest_framework.throttling import AnonRateThrottle
+from accounts.public_throttle import SharedPublicThrottle
 from rest_framework.views import APIView
 
 from orders.models import Order, OrderItem
@@ -58,8 +58,9 @@ class DailyInventoryView(APIView):
         return Response(inventory_response(inventory_day))
 
 
-class PublicInventoryThrottle(AnonRateThrottle):
-    rate = "120/hour"
+class PublicInventoryThrottle(SharedPublicThrottle):
+    scope = 'availability'
+    limit = 120
 
 
 class PublicInventoryAvailabilityView(APIView):

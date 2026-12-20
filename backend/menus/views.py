@@ -127,6 +127,12 @@ class MenuViewSet(viewsets.ModelViewSet):
                 record_menu_event(menu, "Versión creada", from_version=source.version, source_menu_id=source.pk)
         return Response(self.get_serializer(menu).data, status=status.HTTP_200_OK)
 
+    def update(self, request, *args, **kwargs):
+        # PUT must follow the same versioning path as PATCH. Validate full input first.
+        serializer = self.get_serializer(self.get_object(), data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return self.partial_update(request, *args, **kwargs)
+
     @action(detail=False, methods=["get"], url_path="active", permission_classes=[AllowAny])
     def active(self, request):
         activate_due_menus()

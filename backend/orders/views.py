@@ -1,10 +1,11 @@
 from django.db.models import Prefetch
 from rest_framework import status, viewsets
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
-from rest_framework.throttling import AnonRateThrottle
+from accounts.public_throttle import SharedPublicThrottle
 
 from .models import Order, OrderHistory, OrderItem
 from .serializers import (
@@ -17,8 +18,9 @@ from .serializers import (
 from .services import cancel_delivered_order, create_public_order, edit_order, transition_order
 
 
-class PublicOrderThrottle(AnonRateThrottle):
-    rate = "30/hour"
+class PublicOrderThrottle(SharedPublicThrottle):
+    scope = 'orders'
+    limit = 30
 
 
 class OrderViewSet(viewsets.GenericViewSet):
@@ -64,6 +66,8 @@ class OrderViewSet(viewsets.GenericViewSet):
         return Response(OrderSerializer(self.get_object()).data)
 
     def create(self, request, *args, **kwargs):
+        # Public browser submissions also require CSRF, even without a session.
+        SessionAuthentication().enforce_csrf(request)
         serializer = PublicOrderCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         order, replay = create_public_order(serializer.validated_data)

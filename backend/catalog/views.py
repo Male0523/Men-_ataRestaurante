@@ -1,9 +1,24 @@
 
 from rest_framework import mixins, viewsets
 from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.exceptions import APIException
+from boto3.exceptions import Boto3Error
+from botocore.exceptions import BotoCoreError, ClientError
 
 from .models import Category, Dish
 from .serializers import CategorySerializer, DishSerializer
+
+
+class ImageStorageUnavailable(APIException):
+    status_code = 503
+    default_detail = 'No se pudo guardar la fotografía. Intenta nuevamente.'
+
+
+def save_dish(serializer):
+    try:
+        serializer.save()
+    except (Boto3Error, BotoCoreError, ClientError, OSError):
+        raise ImageStorageUnavailable() from None
 
 
 class CategoryViewSet(
@@ -36,6 +51,12 @@ class DishViewSet(
     viewsets.GenericViewSet
 ):
     serializer_class = DishSerializer
+
+    def perform_create(self, serializer):
+        save_dish(serializer)
+
+    def perform_update(self, serializer):
+        save_dish(serializer)
 
     def get_queryset(self):
         queryset = Dish.objects.select_related("category")

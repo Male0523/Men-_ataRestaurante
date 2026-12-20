@@ -161,6 +161,18 @@ class MenuApiTests(TestCase):
         self.assertEqual(response.json()["version"], 2)
         self.assertEqual(response.json()["status"], Menu.Status.DRAFT)
 
+    def test_put_published_menu_creates_a_draft_without_changing_original(self):
+        self.admin_login()
+        original = self.create_draft()
+        self.post_action(original['id'], 'request-authorization')
+        self.post_action(original['id'], 'approve')
+        response = self.client.put(reverse('menu-detail', args=[original['id']]),
+                                   data=json.dumps(self.payload(title='Nueva versión')), content_type='application/json')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['status'], Menu.Status.DRAFT)
+        self.assertEqual(response.json()['version'], 2)
+        self.assertEqual(Menu.objects.get(pk=original['id']).title, 'Menú de prueba')
+
     def test_future_menu_is_hidden_until_authorized_schedule_is_due(self):
         self.admin_login()
         now = timezone.now()
