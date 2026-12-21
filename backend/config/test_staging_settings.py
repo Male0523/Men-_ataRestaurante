@@ -11,7 +11,8 @@ from django.test import RequestFactory, SimpleTestCase, override_settings
 
 from .request_audit import RequestAuditMiddleware, SanitizeDjangoLogFilter
 from .staging_gate import StagingGateMiddleware
-from .staging_storage import StagingPrivateS3Storage, valid_dish_key
+from .cloudinary_storage import StagingCloudinaryStorage
+from .staging_storage import valid_dish_key
 from .infrastructure_views import staging_media
 
 
@@ -24,9 +25,9 @@ class StagingSettingsTests(SimpleTestCase):
             'CORS_ALLOWED_ORIGINS': '', 'DB_SSLMODE': 'require', 'DB_NAME': 'isolated_test',
             'DB_USER': 'test', 'DB_PASSWORD': 'test-only', 'DB_HOST': 'db.example.test', 'DB_PORT': '5432',
             'STAGING_DB_NAME': 'isolated_test', 'STAGING_DB_HOST': 'db.example.test',
-            'AWS_STORAGE_BUCKET_NAME': 'test-staging-bucket', 'STAGING_S3_BUCKET_NAME': 'test-staging-bucket',
-            'AWS_S3_REGION_NAME': 'test-region', 'AWS_ACCESS_KEY_ID': 'test-only',
-            'AWS_SECRET_ACCESS_KEY': 'test-only', 'TRUST_PROXY_SSL_HEADER': 'True',
+            'CLOUDINARY_CLOUD_NAME': 'test-staging-cloud', 'STAGING_CLOUDINARY_CLOUD_NAME': 'test-staging-cloud',
+            'CLOUDINARY_API_KEY': 'test-only', 'CLOUDINARY_API_SECRET': 'test-only',
+            'TRUST_PROXY_SSL_HEADER': 'True',
             'SECURE_SSL_REDIRECT': 'True', 'LOGIN_TRUSTED_PROXY_HOPS': '0',
             'STAGING_GATE_TOKEN': 'staging-test-only-' + 'abcdef0123456789' * 4,
         }
@@ -34,7 +35,8 @@ class StagingSettingsTests(SimpleTestCase):
         self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
         for overrides in (
             {'STAGING_DB_NAME': 'different'},
-            {'STAGING_S3_BUCKET_NAME': 'different'},
+            {'STAGING_CLOUDINARY_CLOUD_NAME': 'different'},
+            {'CLOUDINARY_API_SECRET': ''},
             {'DB_NAME': 'ata_dev', 'STAGING_DB_NAME': 'ata_dev'},
             {'DB_HOST': '127.0.0.1', 'STAGING_DB_HOST': '127.0.0.1'},
             {'STAGING_GATE_TOKEN': ''},
@@ -64,13 +66,16 @@ class StagingSettingsTests(SimpleTestCase):
         self.assertEqual(gate(factory.get('/health/')).status_code, 200)
 
     def test_private_staging_media_uses_stable_proxy_paths(self):
-        storage = StagingPrivateS3Storage.__new__(StagingPrivateS3Storage)
+        storage = StagingCloudinaryStorage()
         self.assertEqual(storage.url('dishes/test image.png'), '/api/__staging_media/dishes/test%20image.png')
         for key in ('../private.png', '/dishes/a.png', 'dishes/../private.png'):
             self.assertFalse(valid_dish_key(key))
         with patch('config.infrastructure_views.storages') as storages:
             storages.__getitem__.return_value.open.return_value = BytesIO(b'test-image')
-            response = staging_media(RequestFactory().get('/'), 'dishes/test.png')
+            request = RequestFactory().get('/')
+            request.user = SimpleNamespace(is_authenticated=True, is_active=True, is_staff=True,
+                                           is_archived=False, must_change_password=False)
+            response = staging_media(request, 'dishes/test.png')
             self.assertEqual(response['Content-Type'], 'image/png')
             self.assertEqual(b''.join(response.streaming_content), b'test-image')
             response.close()

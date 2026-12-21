@@ -2,7 +2,7 @@
 
 ## Arquitectura y alcance
 
-Netlify alojará el frontend React/Vite. Render Web Service ejecutará Django REST Framework con Gunicorn y WhiteNoise. Neon PostgreSQL Free almacenará los datos y Cloudflare R2 Standard alojará las imágenes. Un proxy de mismo origen en Netlify Functions comunica el navegador con Render.
+Netlify alojará el frontend React/Vite. Render Web Service ejecutará Django REST Framework con Gunicorn y WhiteNoise. Neon PostgreSQL Free almacenará los datos. Staging utiliza Cloudinary para imágenes y producción conserva la configuración S3/R2. Un proxy de mismo origen en Netlify Functions comunica el navegador con Render.
 
 El código conserva la función de Vercel e incluye un adaptador para Netlify Functions. La protección del sitio, Neon, R2 y Render requieren configuración y validación real. Esta preparación no crea recursos ni realiza despliegues.
 
@@ -50,7 +50,9 @@ Neon Free documenta 100 CU-horas mensuales, 1 GB de almacenamiento y 5 GB de tra
 
 ## Cloudflare R2
 
-Crear un bucket independiente por entorno y un token de API S3 limitado a ese bucket. Utilizar permisos mínimos de lectura y escritura. Limitar las eliminaciones a una identidad autorizada. Mantener privado el bucket de staging. La configuración actual de producción genera URLs sin firma, por lo que un bucket privado de producción necesita una ruta autenticada adicional antes de poder servir imágenes. Si las fotografías son públicas, configurar explícitamente un dominio público autorizado y revisar su exposición.
+Esta sección corresponde a producción. Para staging configurar en Render `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` y `STAGING_CLOUDINARY_CLOUD_NAME` con el nombre del entorno aislado verificado. Las claves permanecen en el servidor. Django carga imágenes como `authenticated` y autoriza su lectura según el menú público o la sesión administrativa. Las URL de descarga firmadas caducan en 60 segundos y permanecen en el servidor. Consultar [la guía de staging](staging-validation.md). No se transfieren imágenes automáticamente.
+
+Crear un bucket de producción y un token de API S3 limitado a ese bucket. Utilizar permisos mínimos de lectura y escritura. Limitar las eliminaciones a una identidad autorizada. La configuración actual de producción genera URLs sin firma, por lo que un bucket privado de producción necesita una ruta autenticada adicional antes de poder servir imágenes. Si las fotografías son públicas, configurar explícitamente un dominio público autorizado y revisar su exposición.
 
 | Variable | Uso |
 | --- | --- |
@@ -58,8 +60,7 @@ Crear un bucket independiente por entorno y un token de API S3 limitado a ese bu
 | `AWS_S3_REGION_NAME` | `auto` para R2. |
 | `AWS_S3_ENDPOINT_URL` | Endpoint S3 HTTPS de la cuenta R2, sin ruta de bucket. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Credenciales S3 del token R2. Solo servidor. |
-| `AWS_S3_CUSTOM_DOMAIN` | Opcional para un dominio público autorizado. No configurar en el bucket privado de staging. |
-| `STAGING_S3_BUCKET_NAME` | Solo staging. Debe coincidir con el bucket aislado verificado. |
+| `AWS_S3_CUSTOM_DOMAIN` | Opcional para un dominio público autorizado de producción. |
 
 El formato de endpoint R2 es `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`. Usar el endpoint que indique Cloudflare para la cuenta y jurisdicción elegidas. Los identificadores entre ángulos son marcadores de configuración.
 

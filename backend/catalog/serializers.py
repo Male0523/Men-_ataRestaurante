@@ -1,6 +1,23 @@
 
 from rest_framework import serializers
+from django.conf import settings
+from config.staging_media_policy import PRIVATE_PREFIX, public_image_url, request_public_image_keys, staff_can_read_private
 from .models import Category, Dish
+
+
+class DishImageField(serializers.ImageField):
+    def to_representation(self, value):
+        if not value:
+            return None
+        request = self.context.get('request')
+        if not staff_can_read_private(getattr(request, 'user', None)):
+            if value.name not in request_public_image_keys(request):
+                return None
+            if settings.DJANGO_ENV == 'staging':
+                return public_image_url(value.name)
+        if settings.DJANGO_ENV == 'staging' or value.url.startswith(PRIVATE_PREFIX):
+            return value.url
+        return super().to_representation(value)
 
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -23,7 +40,7 @@ class DishSerializer(serializers.ModelSerializer):
         read_only=True
     )
 
-    image = serializers.ImageField(
+    image = DishImageField(
         required=False,
         allow_null=True
     )

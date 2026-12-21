@@ -3,6 +3,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta
 from io import StringIO
+from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -25,6 +26,8 @@ class InfrastructureTests(TestCase):
 
     def test_legacy_media_only_redirects_dish_keys(self):
         request = RequestFactory().get('/media/dishes/a.jpg')
+        request.user = SimpleNamespace(is_authenticated=True, is_active=True, is_staff=True,
+                                       is_archived=False, must_change_password=False)
         with patch('config.infrastructure_views.storages') as storage:
             storage.__getitem__.return_value.url.return_value = 'https://bucket.example/dishes/a.jpg'
             self.assertEqual(legacy_media(request, 'dishes/a.jpg')['Location'], 'https://bucket.example/dishes/a.jpg')

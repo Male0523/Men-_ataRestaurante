@@ -54,6 +54,10 @@ class Menu(models.Model):
 class MenuItem(models.Model):
     menu = models.ForeignKey(Menu, on_delete=models.CASCADE, related_name="items")
     dish = models.ForeignKey("catalog.Dish", on_delete=models.PROTECT, related_name="menu_snapshots")
+    image_asset = models.ForeignKey(
+        "catalog.DishImageAsset", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="menu_snapshots", editable=False,
+    )
     position = models.PositiveSmallIntegerField(default=0)
     name = models.CharField(max_length=150, verbose_name="nombre publicado")
     description = models.TextField(blank=True, verbose_name="descripción publicada")

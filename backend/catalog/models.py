@@ -1,8 +1,10 @@
 
 from decimal import Decimal
+import uuid
 
 from django.core.validators import MinValueValidator
-from django.db import models
+from django.core.files.uploadedfile import UploadedFile
+from django.db import models, transaction
 
 
 class Category(models.Model):
@@ -82,3 +84,25 @@ class Dish(models.Model):
 
     def __str__(self):
         return self.name
+
+    def save(self, *args, **kwargs):
+        # A path assigned by a client or inherited from an old record proves no
+        # ownership. Register only a new file actually uploaded to this dish.
+        image = self.image
+        fields = kwargs.get('update_fields')
+        uploaded = (image and not image._committed and isinstance(image.file, UploadedFile)
+                    and (fields is None or 'image' in fields))
+        if not uploaded:
+            return super().save(*args, **kwargs)
+        with transaction.atomic():
+            result = super().save(*args, **kwargs)
+            DishImageAsset.objects.create(dish=self, storage_name=self.image.name)
+        return result
+
+
+class DishImageAsset(models.Model):
+    """Ownership established at upload time; never inferred from a URL."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    dish = models.ForeignKey(Dish, on_delete=models.PROTECT, related_name='image_assets')
+    storage_name = models.CharField(max_length=100, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)

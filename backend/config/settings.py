@@ -171,7 +171,7 @@ STORAGES = {
     'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage' if PRODUCTION else 'django.contrib.staticfiles.storage.StaticFilesStorage'},
 }
 
-if PRODUCTION:
+if DJANGO_ENV == 'production':
     AWS_STORAGE_BUCKET_NAME = os.getenv('AWS_STORAGE_BUCKET_NAME', '')
     AWS_S3_REGION_NAME = os.getenv('AWS_S3_REGION_NAME', '')
     AWS_S3_ENDPOINT_URL = os.getenv('AWS_S3_ENDPOINT_URL') or None
@@ -190,8 +190,14 @@ if PRODUCTION:
         'BACKEND': 'storages.backends.s3.S3Storage',
         'OPTIONS': {'file_overwrite': False, 'default_acl': None, 'querystring_auth': False},
     }
-    if DJANGO_ENV == 'staging':
-        STORAGES['default']['BACKEND'] = 'config.staging_storage.StagingPrivateS3Storage'
+
+if DJANGO_ENV == 'staging':
+    CLOUDINARY_CLOUD_NAME = os.getenv('CLOUDINARY_CLOUD_NAME', '')
+    CLOUDINARY_API_KEY = os.getenv('CLOUDINARY_API_KEY', '')
+    CLOUDINARY_API_SECRET = os.getenv('CLOUDINARY_API_SECRET', '')
+    if not all((CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET)):
+        raise ImproperlyConfigured('Staging requiere configuración explícita de Cloudinary.')
+    STORAGES['default'] = {'BACKEND': 'config.cloudinary_storage.StagingCloudinaryStorage'}
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
@@ -242,11 +248,11 @@ if DJANGO_ENV == 'staging':
     expected = {
         'DB_NAME': 'STAGING_DB_NAME',
         'DB_HOST': 'STAGING_DB_HOST',
-        'AWS_STORAGE_BUCKET_NAME': 'STAGING_S3_BUCKET_NAME',
+        'CLOUDINARY_CLOUD_NAME': 'STAGING_CLOUDINARY_CLOUD_NAME',
     }
     if any(not os.getenv(marker) or os.getenv(name) != os.getenv(marker)
            for name, marker in expected.items()):
-        raise ImproperlyConfigured('Staging requiere identificar explícitamente su base y bucket aislados.')
+        raise ImproperlyConfigured('Staging requiere identificar explícitamente su base y entorno Cloudinary aislados.')
     if os.getenv('DB_NAME', '').casefold() == 'ata_dev' or os.getenv('DB_HOST', '').lower() in (
         'localhost', '127.0.0.1', '::1', '0.0.0.0',
     ):
@@ -265,8 +271,14 @@ LOGGING = {
     'handlers': {
         'ata_console': {'class': 'logging.StreamHandler'},
         'safe_django': {'class': 'logging.StreamHandler', 'filters': ['sanitize_django']},
+        'discard_provider': {'class': 'logging.NullHandler'},
     },
     'loggers': {
+        # Provider debug/error messages may contain signed URLs or headers.
+        'cloudinary': {'handlers': ['discard_provider'], 'level': 'CRITICAL', 'propagate': False},
+        'urllib3': {'handlers': ['discard_provider'], 'level': 'CRITICAL', 'propagate': False},
+        'requests': {'handlers': ['discard_provider'], 'level': 'CRITICAL', 'propagate': False},
+        'http.client': {'handlers': ['discard_provider'], 'level': 'CRITICAL', 'propagate': False},
         'django.request': {'handlers': ['safe_django'], 'level': 'WARNING', 'propagate': False},
         'django.security': {'handlers': ['safe_django'], 'level': 'WARNING', 'propagate': False},
         'ata.http': {'handlers': ['ata_console'], 'level': 'WARNING', 'propagate': False},

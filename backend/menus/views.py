@@ -1,4 +1,5 @@
 from django.db import transaction
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Max
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -12,6 +13,14 @@ from .models import Menu, MenuAuthorizationRequest, MenuItem
 from .serializers import MenuSerializer, PublicMenuSerializer
 from .public import public_menus
 from .services import activate_due_menus, record_menu_event, replace_previous_publications
+from .image_integrity import validate_menu_images
+
+
+def check_menu_images(menu):
+    try:
+        validate_menu_images(menu)
+    except DjangoValidationError as exc:
+        raise ValidationError({'items': exc.messages}) from None
 
 
 def replace_menu_items(menu, items):
@@ -109,7 +118,7 @@ class MenuViewSet(viewsets.ModelViewSet):
                 }
                 menu = Menu.objects.create(**menu_data)
                 replace_menu_items(menu, items if items is not None else list(source.items.values(
-                    "dish_id", "position", "name", "description", "price", "image", "image_position",
+                    "dish_id", "image_asset_id", "position", "name", "description", "price", "image", "image_position",
                     "is_special", "is_active", "menu_available",
                 )))
                 if previous_status in {Menu.Status.PENDING, Menu.Status.REJECTED, Menu.Status.SCHEDULED}:
@@ -155,6 +164,7 @@ class MenuViewSet(viewsets.ModelViewSet):
                 raise ValidationError({"status": "Solo un borrador con platos activos y disponibles puede solicitar autorización."})
             if menu.date < timezone.localdate():
                 raise ValidationError({"date": "No se pueden solicitar menús con fecha pasada."})
+            check_menu_images(menu)
             if Menu.objects.select_for_update().filter(date=menu.date, status=Menu.Status.PENDING).exclude(pk=menu.pk).exists():
                 raise ValidationError({"date": "Ya existe una solicitud pendiente para esta fecha."})
             request_row = MenuAuthorizationRequest.objects.create(menu=menu)
@@ -169,6 +179,7 @@ class MenuViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             menu = Menu.objects.select_for_update().get(pk=self.get_object().pk)
             self.validate_pending_latest(menu)
+            check_menu_images(menu)
             now = timezone.now()
             today = timezone.localdate()
             if menu.date < today:

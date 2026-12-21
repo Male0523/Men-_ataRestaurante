@@ -108,3 +108,17 @@ test('Django permission and CSRF errors pass through without caching', async () 
   assert.equal(response.headers.get('cache-control'), 'private, no-store');
   assert.deepEqual(await response.json(), { detail: 'CSRF verification failed.' });
 });
+
+test('the staging gate does not turn an anonymous private image request into a session', async () => {
+  const url = frontend + '/api/__staging_media/dishes/private.png';
+  for (const cookie of [undefined, 'sessionid=test-session']) {
+    const request = new Request(url, { headers: cookie ? { cookie } : {} });
+    const response = await handleNetlifyProxy(request, env, async (_url, options) => {
+      assert.equal(options.headers.get('x-ata-staging-gate'), env.STAGING_GATE_TOKEN);
+      assert.equal(options.headers.get('cookie'), cookie ?? null);
+      return new Response(null, { status: cookie ? 200 : 404 });
+    });
+    assert.equal(response.status, cookie ? 200 : 404);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  }
+});
