@@ -2,92 +2,99 @@
 
 ## Arquitectura y alcance
 
-Vercel sirve el build Vite y una función Node reenvía `/api/` a Django en Render. Django usa PostgreSQL administrado y almacena nuevas fotografías en un bucket S3 compatible. Los archivos estáticos de Django se sirven con WhiteNoise. Un cron de Render ejecutará el comando de menús. El navegador mantiene las cookies bajo el origen de Vercel.
+Cloudflare Pages alojará el frontend React/Vite. Render Web Service ejecutará Django REST Framework con Gunicorn y WhiteNoise. Neon PostgreSQL Free almacenará los datos y Cloudflare R2 Standard alojará las imágenes. Un proxy de mismo origen en Pages Functions deberá comunicar el navegador con Render.
 
-El código prepara estos componentes. Las cuentas, dominios, políticas, respaldos y servicios requieren configuración manual. No se han creado servicios ni realizado despliegues.
+Esta es la arquitectura elegida. El código actual conserva la función de Vercel y todavía no incluye la adaptación a Pages Functions. La configuración de Cloudflare Access, Neon, R2 y Render requiere intervención y validación real. No se han creado recursos ni realizado despliegues en esta actualización documental.
 
-## Render y PostgreSQL
+Mantener proyectos Neon, buckets R2, credenciales y servicios separados para staging y producción. Usar una base independiente y vacía para staging, sin copiar datos personales de producción. El desarrollo local conserva su configuración actual de Vite, PostgreSQL y archivos locales.
 
-Configurar un servicio Python con raíz `backend`, versión de Python 3.13 compatible con el entorno validado y estas instrucciones.
+## Render
 
-| Campo | Valor |
+Configurar un Web Service Python con raíz `backend` y una versión de Python 3.13 compatible con las dependencias.
+
+| Campo | Valor previsto |
 | --- | --- |
 | Build | `pip install -r requirements.txt && python manage.py collectstatic --noinput` |
 | Pre-deploy | `python manage.py migrate --noinput` |
 | Start | `gunicorn config.wsgi:application --bind 0.0.0.0:$PORT` |
 | Health check | `/health/` |
 
-El endpoint devuelve `ok` cuando PostgreSQL responde a `SELECT 1` y 503 cuando falla. No publica detalles de conexión. El comando pre-deploy depende del tipo de servicio y plan de Render. Si no está disponible, ejecutar las migraciones como paso manual controlado antes de habilitar tráfico. No ejecutar migraciones desde cada worker.
+El health check ejecuta `SELECT 1` y devuelve 503 si la base no responde. El paso pre-deploy depende del plan de Render. Si no está disponible, ejecutar migraciones una sola vez desde un trabajo controlado antes de habilitar tráfico. Evitar migraciones en cada worker. Fijar `PYTHON_VERSION` a una versión completa verificada para el servicio.
 
-Crear manualmente PostgreSQL administrado en la misma región. Usar sus datos de conexión internos y limitar el acceso externo. Configurar `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST` y `DB_PORT` en el gestor de secretos. Revisar TLS de la conexión y la política del proveedor antes de habilitar tráfico. La aplicación conserva `America/Bogota`.
+El Web Service Free se suspende tras 15 minutos sin tráfico entrante y puede tardar cerca de un minuto en despertar. Las 750 horas gratuitas mensuales son compartidas por los servicios web Free del workspace. Al agotarlas se suspenden hasta el siguiente mes. Los servicios Free tienen límites de transferencia y compilación, y su sistema de archivos es efímero. No guardar imágenes ni respaldos allí. Para operación crítica evaluar un plan sin suspensión y revisar sus costos.
 
-## Variables
+## Cloudflare Pages
 
-| Variable | Uso | Secreta |
-| --- | --- | --- |
-| `DJANGO_ENV=production`, `DEBUG=False` | Activa validaciones y almacenamiento remoto | No |
-| `SECRET_KEY` | Clave aleatoria fuerte de Django | Sí |
-| `ALLOWED_HOSTS` | Host exacto de Render, separado por comas si hay más | No |
-| `CSRF_TRUSTED_ORIGINS` | Origen HTTPS exacto de Vercel, sin barra final | No |
-| `CORS_ALLOWED_ORIGINS` | Vacío con proxy de mismo origen; lista HTTPS si se requiere | No |
-| `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | Conexión PostgreSQL | Contraseña y datos de conexión restringidos |
-| `DB_SSLMODE` | TLS PostgreSQL, por defecto `require`; evaluar `verify-full` con CA | No |
-| `AWS_STORAGE_BUCKET_NAME`, `AWS_S3_REGION_NAME` | Bucket de imágenes y región | No |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Credenciales limitadas al bucket | Sí |
-| `AWS_S3_ENDPOINT_URL`, `AWS_S3_CUSTOM_DOMAIN` | Endpoint HTTPS y dominio público opcionales | No |
-| `TRUST_PROXY_SSL_HEADER=True` | Solo tras verificar la terminación TLS del proxy | No |
-| `LOGIN_TRUSTED_PROXY_HOPS` | Saltos verificados desde la derecha de `X-Forwarded-For` | No |
-| `SECURE_SSL_REDIRECT`, `SECURE_HSTS_SECONDS` | HTTPS y HSTS gradual | No |
-| `SESSION_COOKIE_SECURE`, `SESSION_COOKIE_HTTPONLY`, `SESSION_COOKIE_SAMESITE` | Cookies de sesión | No |
-| `CSRF_COOKIE_SECURE`, `CSRF_COOKIE_SAMESITE` | Protección CSRF | No |
-| `SECURE_HSTS_INCLUDE_SUBDOMAINS`, `SECURE_HSTS_PRELOAD` | Mantener desactivados hasta evaluar alcance | No |
+Configurar el proyecto con raíz del repositorio, build `npm run build` y salida `dist`. Usar la versión de Node compatible con el proyecto. Separar las variables de preview y producción y controlar qué rama publica cada entorno.
 
-Producción rechaza configuraciones obligatorias incompletas. HSTS empieza en cero y las cookies usan `Lax`. Verificar la cadena real Vercel/Render antes de confiar en cabeceras de proxy. Sin saltos verificados, el límite por IP puede agrupar usuarios detrás del proxy. No registrar variables, cookies ni URLs privadas.
+El proxy pendiente de adaptación deberá atender `/api/*` desde Pages Functions y reenviar al origen HTTPS autorizado de Render. Debe conservar método, consulta, cuerpos JSON y multipart, cookies, encabezado CSRF y Origin. Reenviar cada `Set-Cookie` por separado, preservar estados y `Retry-After`, y evitar caché compartida de la API. Verificar rutas de imágenes y redirecciones. La función existente bajo `api/` usa la interfaz de Vercel y aún no implementa este contrato en Pages.
 
-## Vercel
+Configurar `BACKEND_ORIGIN` como binding de servidor de Pages. Para staging, configurar `STAGING_GATE_TOKEN` como secreto de Pages y Render. La función deberá inyectarlo al servidor y descartar cualquier valor entrante. Nunca usar el prefijo `VITE_` para secretos. Los bindings de Pages se leen desde `context.env`.
 
-Configurar la raíz del repositorio, `npm run build` y salida `dist`. Definir `BACKEND_ORIGIN` en el entorno de la función Vercel con el origen HTTPS público de Render, sin ruta. La variable se lee del servidor y no se incorpora al bundle Vite. El proxy acepta rutas `/api/`, conserva método, consulta, cuerpo y encabezados de sesión y CSRF. Los `Set-Cookie` se reenvían por separado y las respuestas no se almacenan en caché. `vercel.json` también dirige referencias antiguas `/media/` al proxy. El desarrollo conserva el proxy de Vite.
+En Free, Pages permite 500 builds mensuales, uno simultáneo por cuenta, con 20 minutos por build y 25 MiB por archivo. Las Pages Functions consumen las cuotas de Workers. Workers Free documenta 100 000 solicitudes diarias y 10 ms de CPU por solicitud. El proxy puede alcanzar esas cuotas aunque los archivos estáticos sigan disponibles. Revisar límites y métricas antes de habilitar tráfico.
 
-Verificar en un entorno de prueba real el enrutamiento de la función, login, logout, cookies, CSRF, carga de fotografías y pedidos. Vercel limita el tamaño de solicitudes de funciones. Ajustar el tamaño de imágenes al límite del plan o diseñar una carga directa autorizada en una fase posterior. No activar caché compartida para la API.
+## Neon PostgreSQL
 
-## Imágenes S3 y conservación
+Crear proyectos Neon separados para staging y producción, con roles propios de privilegios mínimos. Usar el endpoint y las credenciales del proyecto correspondiente. Configurar TLS con `DB_SSLMODE=require` como mínimo y evaluar `verify-full` con la CA apropiada. Verificar el hostname antes de conectar. Para migraciones y `pg_dump`, preferir una conexión directa compatible con las herramientas. Si se elige el endpoint pooled para la aplicación, validar cursores y límites de conexión de Django.
 
-Configurar un bucket exclusivo para fotografías públicas de platos. Permitir lectura pública únicamente del prefijo destinado a platos y escritura a la identidad del backend con permisos mínimos. Las URLs persistentes no llevan firmas temporales. No colocar documentos privados en ese bucket. Para un proveedor compatible, verificar endpoint HTTPS, región, estilo de direccionamiento y dominio público. La configuración usa `ImageField` existente y evita sobrescribir nombres de archivo.
+| Variable | Uso |
+| --- | --- |
+| `DB_NAME`, `DB_USER`, `DB_PASSWORD` | Base, rol y contraseña de Neon del entorno. |
+| `DB_HOST`, `DB_PORT` | Host y puerto de la conexión Neon. |
+| `DB_SSLMODE` | Modo TLS de PostgreSQL. |
+| `STAGING_DB_NAME`, `STAGING_DB_HOST` | Solo staging. Deben coincidir con los recursos aislados verificados. |
 
-Inventario local observado en esta revisión, relativo a `backend/media/`. Las imágenes permanecen en su ubicación y no se subieron.
+El código espera variables separadas. Si Neon entrega una cadena de conexión, extraer sus componentes de forma segura en el gestor de secretos, decodificando los caracteres escapados del usuario y contraseña. No imprimir la cadena ni incorporarla al frontend.
 
-| Clave | Bytes | SHA-256 |
-| --- | ---: | --- |
-| `dishes/2026/12/ATA-Menu-2026-12-18-v2-square.png` | 654772 | `1DDC90E6BDC7BC565568C797ADCDC5875CF01FDDA4504B57FB294F8747344ED3` |
-| `dishes/2026/12/lomito_en_julianas.jpg` | 39322 | `64B498B136FF9BF7E217967488E2C07B4B4B43E765076EBE50EBC9A1E85F755B` |
+Neon Free documenta 100 CU-horas mensuales, 1 GB de almacenamiento y 5 GB de transferencia pública por proyecto. El cómputo escala a cero tras cinco minutos de inactividad y se reactiva en la siguiente conexión, con posible latencia inicial. Al agotar cómputo o transferencia, el servicio puede suspender el cómputo hasta el siguiente periodo o una ampliación. El exceso de almacenamiento impide operaciones que lo incrementen. La recuperación instantánea gratuita cubre hasta seis horas y 1 GB de cambios. No hay copias programadas incluidas en Free. Revisar el consumo y mantener respaldos independientes.
 
-Antes de migrar, hacer una copia independiente de los originales y generar un manifiesto SHA-256 de todos los archivos actuales. Revisar las referencias de `Dish.image`, snapshots de menú y pedidos en una copia aislada de PostgreSQL. Copiar manualmente los objetos conservando exactamente las claves relativas. Descargar una copia de verificación y comparar tamaño y SHA-256 con el manifiesto. Los ETag de S3 no siempre son hashes del contenido. Validar las URLs nuevas y las referencias `/media/dishes/` mediante redirección. Las URLs absolutas antiguas que apunten a localhost u otro dominio requieren un plan de compatibilidad específico y revisión de snapshots. Mantener los originales hasta verificar todo y aprobar el cambio. Esta fase no modifica referencias ni copia archivos.
+## Cloudflare R2
+
+Crear un bucket independiente por entorno y un token de API S3 limitado a ese bucket. Utilizar permisos mínimos de lectura y escritura. Limitar las eliminaciones a una identidad autorizada. Mantener privado el bucket de staging. La configuración actual de producción genera URLs sin firma, por lo que un bucket privado de producción necesita una ruta autenticada adicional antes de poder servir imágenes. Si las fotografías son públicas, configurar explícitamente un dominio público autorizado y revisar su exposición.
+
+| Variable | Uso |
+| --- | --- |
+| `AWS_STORAGE_BUCKET_NAME` | Nombre del bucket R2 del entorno. |
+| `AWS_S3_REGION_NAME` | `auto` para R2. |
+| `AWS_S3_ENDPOINT_URL` | Endpoint S3 HTTPS de la cuenta R2, sin ruta de bucket. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Credenciales S3 del token R2. Solo servidor. |
+| `AWS_S3_CUSTOM_DOMAIN` | Opcional para un dominio público autorizado. No configurar en el bucket privado de staging. |
+| `STAGING_S3_BUCKET_NAME` | Solo staging. Debe coincidir con el bucket aislado verificado. |
+
+El formato de endpoint R2 es `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`. Usar el endpoint que indique Cloudflare para la cuenta y jurisdicción elegidas. Los identificadores entre ángulos son marcadores de configuración.
+
+R2 Standard incluye 10 GB-mes, un millón de operaciones clase A y diez millones clase B al mes. El egreso directo de R2 es gratuito. El exceso y otras clases de almacenamiento pueden facturarse. Los servicios intermediarios tienen sus propias cuotas. Configurar alertas de uso y respaldos independientes de objetos. No asumir disponibilidad garantizada por el plan gratuito.
+
+Las dos imágenes locales documentadas en [la auditoría](preproduction-audit.md) deben conservarse. Antes de una transferencia autorizada, generar un manifiesto de claves, tamaños y SHA-256, revisar referencias de catálogo y snapshots, y comparar hashes de las copias descargadas. No usar ETag como sustituto de SHA-256.
+
+## Seguridad y variables comunes
+
+Configurar `DJANGO_ENV=production`, `DEBUG=False`, `PYTHON_DOTENV_DISABLED=1` y una `SECRET_KEY` independiente en el gestor de secretos. Definir `ALLOWED_HOSTS` con el host de Render y `CSRF_TRUSTED_ORIGINS` con el origen HTTPS exacto de Pages. Mantener `CORS_ALLOWED_ORIGINS` vacío cuando se use el proxy de mismo origen.
+
+Mantener cookies seguras, sesión HttpOnly y SameSite Lax. Verificar la cadena de terminación TLS antes de habilitar `TRUST_PROXY_SSL_HEADER` y `SECURE_SSL_REDIRECT`. Conservar `LOGIN_TRUSTED_PROXY_HOPS=0` hasta verificar cómo Pages y Render tratan las cabeceras y el acceso directo. El límite puede agrupar usuarios detrás del proxy. Comprobarlo antes de habilitar tráfico.
+
+HSTS empieza en cero y produce la advertencia W004 de Django. Activarlo gradualmente solo después de validar HTTPS y los dominios. Mantener `SECURE_HSTS_INCLUDE_SUBDOMAINS=False` y `SECURE_HSTS_PRELOAD=False` hasta una revisión específica.
 
 ## Menús programados
 
-Crear manualmente un Render Cron Job con raíz `backend`, las mismas variables necesarias del backend y build `pip install -r requirements.txt`. Ejecutar `python manage.py activate_scheduled_menus` con horario sugerido `* * * * *`. Render interpreta el cron en UTC. El comando usa la fecha y hora de Bogotá, activa únicamente menús autorizados ya vencidos en la jornada y registra el historial. Las ejecuciones repetidas no duplican la activación. Supervisar fallos y retrasos. La consulta web conserva la activación de respaldo.
+Render Cron ejecutará `python manage.py activate_scheduled_menus` con raíz `backend` y las variables del entorno correspondiente. El horario de Render es UTC. La expresión `* * * * *` permite que Django evalúe cada minuto la hora de Bogotá. Para una hora fija, 09:00 de Bogotá corresponde a 14:00 UTC. Los cron de Render tienen un cargo mínimo de USD 1 mensual por servicio y consumo según ejecución. Aprobar su costo antes de crearlos. Vigilar fallos y retrasos.
 
 ## Backups y recuperación
 
-Elegir un plan de PostgreSQL con recuperación a un punto en el tiempo y confirmar su ventana en Render. Configurar adicionalmente un `pg_dump --format=custom` periódico con una versión compatible de PostgreSQL. Usar variables de conexión seguras del entorno y evitar imprimir cadenas de conexión. Guardar los archivos cifrados en un destino externo independiente, con acceso restringido y alertas por fallos. Verificar cada archivo con `pg_restore --list` y checksum SHA-256. Propuesta de retención para aprobar según necesidades legales y costes: 7 diarios, 4 semanales y 12 mensuales. Habilitar versionado y replicación o copia independiente del bucket de imágenes, con retención equivalente y pruebas de lectura.
+Confirmar la ventana de restauración disponible en Neon. Complementarla con `pg_dump --format=custom` periódico, cifrado y almacenado en un destino independiente. Definir retención y alertas según las necesidades y el presupuesto. Respaldar R2 por separado y verificar tamaños y hashes. No guardar secretos en archivos de respaldo o registros.
 
-Para un simulacro, provisionar una base vacía aislada y restaurar allí con `pg_restore --no-owner --no-privileges` usando credenciales específicas del entorno de recuperación. Verificar migraciones, conteos, relaciones, pedidos, balances, snapshots e integridad de imágenes. Nunca restaurar sobre la base operativa. Ante pérdida, detener escrituras si procede, determinar el punto de recuperación, restaurar en una instancia nueva y validar con el responsable. Cambiar la conexión únicamente después de aprobar la recuperación. Conservar la instancia anterior para investigación y definir cómo reconciliar escrituras posteriores.
+Restaurar con `pg_restore --no-owner --no-privileges --exit-on-error` en una base nueva y aislada. Verificar migraciones, conteos, relaciones, movimientos y snapshots. No restaurar sobre la base activa. Para rollback de aplicación, seleccionar una versión compatible con el esquema y ensayar cambios de migración en una copia antes de autorizarlos.
 
-## Migraciones, publicación futura y rollback
+## Lista de intervención
 
-1. Revisar el commit, pruebas, esquema y respaldo verificado. Ensayar en un entorno aislado con copia autorizada.
-2. Configurar dominios, secretos, bucket y permisos. Copiar y verificar imágenes antes de habilitar el tráfico.
-3. Ejecutar migraciones en el paso pre-deploy y comprobar `/health/`. Publicar backend y luego frontend con `BACKEND_ORIGIN` configurado.
-4. Validar sesión, CSRF, menú público, pedidos, inventario, reportes y cron. Elevar HSTS gradualmente tras verificar HTTPS.
-5. Para rollback, detener la publicación y volver a una versión de aplicación compatible con el esquema actual. Evaluar cualquier migración inversa en una copia aislada. Si se necesita recuperación de datos, seguir el procedimiento anterior. No revertir el esquema automáticamente.
+- [ ] Aprobar costos, región, cuentas y separación de recursos.
+- [ ] Implementar y probar el proxy de Pages Functions antes de conectar tráfico.
+- [ ] Verificar Neon, R2, TLS, cookies, CSRF, permisos y límites en staging.
+- [ ] Ejecutar migraciones controladas y comprobar salud, imágenes, pedidos, inventario, reportes y cron.
+- [ ] Probar restauración aislada y revisar alertas antes de autorizar producción.
 
-## Lista de intervención manual
+## Fuentes
 
-- Crear servicios, definir región, dominios y secretos mediante los paneles autorizados.
-- Verificar cabeceras TLS y cadena de IP de extremo a extremo, y configurar confianza solo después.
-- Copiar imágenes, comparar hashes y comprobar referencias históricas.
-- Configurar cron, backups externos, retención, alertas y simulacros.
-- Probar cookies y CSRF reales, cargas multipart, límites de Vercel y conectividad de PostgreSQL/S3.
-- Revisar `manage.py check --deploy` con la configuración real, controles de acceso y logs antes de publicar.
+Límites consultados el 21 de diciembre de 2026. Revalidarlos antes de contratar recursos.
 
-Referencias oficiales: [Render cron](https://render.com/docs/cronjobs), [Render backups](https://render.com/docs/postgresql-backups), [Render exportación a S3](https://render.com/docs/backup-postgresql-to-s3), [Vercel Functions](https://vercel.com/docs/functions/runtimes/node-js), [límites de Vercel](https://vercel.com/docs/functions/limitations).
+[Pages](https://developers.cloudflare.com/pages/platform/limits/) · [Workers](https://developers.cloudflare.com/workers/platform/limits/) · [R2 precios](https://developers.cloudflare.com/r2/pricing/) · [R2 API S3](https://developers.cloudflare.com/r2/get-started/s3/) · [Neon planes](https://neon.com/docs/introduction/plans) · [Render Free](https://render.com/docs/free) · [Render cron](https://render.com/docs/cronjobs).
