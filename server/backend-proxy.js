@@ -1,4 +1,4 @@
-const requestHeaders = ['accept', 'content-type', 'cookie', 'origin', 'x-csrftoken', 'x-requested-with'];
+const requestHeaders = ['accept', 'content-type', 'cookie', 'origin', 'referer', 'x-csrftoken', 'x-requested-with'];
 const responseHeaders = ['content-type', 'content-disposition', 'location', 'vary', 'retry-after'];
 
 export function backendOrigin(value) {
@@ -17,6 +17,7 @@ export async function proxyBackend(request, originValue, fetchImpl = fetch, stag
   }
   const incoming = new URL(request.url);
   let path = incoming.pathname;
+  if (path.startsWith('/api-auth/')) path = `/api/auth/${path.slice('/api-auth/'.length)}`;
   if (path.startsWith('/api/__legacy_media/')) path = `/media/${path.slice('/api/__legacy_media/'.length)}`;
   if (!(path.startsWith('/api/') || path.startsWith('/media/dishes/')) ||
       (path.startsWith('/media/') && !['GET', 'HEAD'].includes(request.method))) {

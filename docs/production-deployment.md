@@ -2,9 +2,9 @@
 
 ## Arquitectura y alcance
 
-Cloudflare Pages alojará el frontend React/Vite. Render Web Service ejecutará Django REST Framework con Gunicorn y WhiteNoise. Neon PostgreSQL Free almacenará los datos y Cloudflare R2 Standard alojará las imágenes. Un proxy de mismo origen en Pages Functions deberá comunicar el navegador con Render.
+Netlify alojará el frontend React/Vite. Render Web Service ejecutará Django REST Framework con Gunicorn y WhiteNoise. Neon PostgreSQL Free almacenará los datos y Cloudflare R2 Standard alojará las imágenes. Un proxy de mismo origen en Netlify Functions comunica el navegador con Render.
 
-Esta es la arquitectura elegida. El código actual conserva la función de Vercel y todavía no incluye la adaptación a Pages Functions. La configuración de Cloudflare Access, Neon, R2 y Render requiere intervención y validación real. No se han creado recursos ni realizado despliegues en esta actualización documental.
+El código conserva la función de Vercel e incluye un adaptador para Netlify Functions. La protección del sitio, Neon, R2 y Render requieren configuración y validación real. Esta preparación no crea recursos ni realiza despliegues.
 
 Mantener proyectos Neon, buckets R2, credenciales y servicios separados para staging y producción. Usar una base independiente y vacía para staging, sin copiar datos personales de producción. El desarrollo local conserva su configuración actual de Vite, PostgreSQL y archivos locales.
 
@@ -23,15 +23,15 @@ El health check ejecuta `SELECT 1` y devuelve 503 si la base no responde. El pas
 
 El Web Service Free se suspende tras 15 minutos sin tráfico entrante y puede tardar cerca de un minuto en despertar. Las 750 horas gratuitas mensuales son compartidas por los servicios web Free del workspace. Al agotarlas se suspenden hasta el siguiente mes. Los servicios Free tienen límites de transferencia y compilación, y su sistema de archivos es efímero. No guardar imágenes ni respaldos allí. Para operación crítica evaluar un plan sin suspensión y revisar sus costos.
 
-## Cloudflare Pages
+## Netlify
 
-Configurar el proyecto con raíz del repositorio, build `npm run build` y salida `dist`. Usar la versión de Node compatible con el proyecto. Separar las variables de preview y producción y controlar qué rama publica cada entorno.
+El archivo `netlify.toml` configura la raíz del repositorio, build `npm run build`, salida `dist`, Functions y Node 22. El proyecto requiere Node 22.12 o posterior. Conectar manualmente `feature/netlify-deployment` a un sitio de staging autorizado, o habilitar un contexto de rama protegido. Mantener la rama de producción del sitio actual sin cambios. Revisar los disparadores automáticos antes de conectar la rama.
 
-El proxy pendiente de adaptación deberá atender `/api/*` desde Pages Functions y reenviar al origen HTTPS autorizado de Render. Debe conservar método, consulta, cuerpos JSON y multipart, cookies, encabezado CSRF y Origin. Reenviar cada `Set-Cookie` por separado, preservar estados y `Retry-After`, y evitar caché compartida de la API. Verificar rutas de imágenes y redirecciones. La función existente bajo `api/` usa la interfaz de Vercel y aún no implementa este contrato en Pages.
+El adaptador de Netlify atiende `/api/*`, `/api-auth/*` y las rutas multimedia permitidas mediante el proxy compartido. Conserva método, consulta, cuerpos JSON y multipart, cookies, CSRF, Origin y Referer. Reenvía cada `Set-Cookie` por separado, preserva estados y `Retry-After`, y evita caché compartida de la API. Las rutas restantes de la SPA se resuelven mediante la regla final de `netlify.toml`. La función de Vercel se conserva independiente.
 
-Configurar `BACKEND_ORIGIN` como binding de servidor de Pages. Para staging, configurar `STAGING_GATE_TOKEN` como secreto de Pages y Render. La función deberá inyectarlo al servidor y descartar cualquier valor entrante. Nunca usar el prefijo `VITE_` para secretos. Los bindings de Pages se leen desde `context.env`.
+Configurar `BACKEND_ORIGIN` como origen HTTPS de Render sin ruta y `STAGING_GATE_TOKEN` como secreto compartido exclusivamente por Netlify Functions y Render de staging. Usar el gestor de variables de Netlify con alcance de Functions y contexto de staging. La función inyecta el token y descarta cualquier valor entrante. Nunca usar el prefijo `VITE_` para secretos. El adaptador de staging falla de forma cerrada si falta la configuración.
 
-En Free, Pages permite 500 builds mensuales, uno simultáneo por cuenta, con 20 minutos por build y 25 MiB por archivo. Las Pages Functions consumen las cuotas de Workers. Workers Free documenta 100 000 solicitudes diarias y 10 ms de CPU por solicitud. El proxy puede alcanzar esas cuotas aunque los archivos estáticos sigan disponibles. Revisar límites y métricas antes de habilitar tráfico.
+Proteger el sitio de staging y todos sus alias antes de habilitar tráfico. La función inyecta la puerta de staging para cada visitante, de modo que la protección del backend por sí sola no restringe el acceso al sitio. Verificar las opciones de protección disponibles en el plan de Netlify. Revisar créditos, límites de solicitudes, duración y tamaño de cargas de Functions en la cuenta. Las cuotas pueden interrumpir la API aunque los archivos estáticos sigan disponibles.
 
 ## Neon PostgreSQL
 
@@ -69,9 +69,9 @@ Las dos imágenes locales documentadas en [la auditoría](preproduction-audit.md
 
 ## Seguridad y variables comunes
 
-Configurar `DJANGO_ENV=production`, `DEBUG=False`, `PYTHON_DOTENV_DISABLED=1` y una `SECRET_KEY` independiente en el gestor de secretos. Definir `ALLOWED_HOSTS` con el host de Render y `CSRF_TRUSTED_ORIGINS` con el origen HTTPS exacto de Pages. Mantener `CORS_ALLOWED_ORIGINS` vacío cuando se use el proxy de mismo origen.
+Configurar `DJANGO_ENV=production`, `DEBUG=False`, `PYTHON_DOTENV_DISABLED=1` y una `SECRET_KEY` independiente en el gestor de secretos. Definir `ALLOWED_HOSTS` con el host de Render y `CSRF_TRUSTED_ORIGINS` con el origen HTTPS exacto de Netlify. Mantener `CORS_ALLOWED_ORIGINS` vacío cuando se use el proxy de mismo origen. El adaptador actual exige la puerta de staging; para producción se requiere una configuración y revisión de seguridad separadas.
 
-Mantener cookies seguras, sesión HttpOnly y SameSite Lax. Verificar la cadena de terminación TLS antes de habilitar `TRUST_PROXY_SSL_HEADER` y `SECURE_SSL_REDIRECT`. Conservar `LOGIN_TRUSTED_PROXY_HOPS=0` hasta verificar cómo Pages y Render tratan las cabeceras y el acceso directo. El límite puede agrupar usuarios detrás del proxy. Comprobarlo antes de habilitar tráfico.
+Mantener cookies seguras, sesión HttpOnly y SameSite Lax, sin dominio explícito. Verificar la cadena de terminación TLS antes de habilitar `TRUST_PROXY_SSL_HEADER` y `SECURE_SSL_REDIRECT`. Conservar `LOGIN_TRUSTED_PROXY_HOPS=0` hasta verificar cómo Netlify y Render tratan las cabeceras y el acceso directo. El límite puede agrupar usuarios detrás del proxy. Comprobarlo antes de habilitar tráfico.
 
 HSTS empieza en cero y produce la advertencia W004 de Django. Activarlo gradualmente solo después de validar HTTPS y los dominios. Mantener `SECURE_HSTS_INCLUDE_SUBDOMAINS=False` y `SECURE_HSTS_PRELOAD=False` hasta una revisión específica.
 
@@ -88,7 +88,7 @@ Restaurar con `pg_restore --no-owner --no-privileges --exit-on-error` en una bas
 ## Lista de intervención
 
 - [ ] Aprobar costos, región, cuentas y separación de recursos.
-- [ ] Implementar y probar el proxy de Pages Functions antes de conectar tráfico.
+- [ ] Probar el proxy de Netlify, protección del sitio, sesión, CSRF y cargas de imágenes antes de conectar tráfico.
 - [ ] Verificar Neon, R2, TLS, cookies, CSRF, permisos y límites en staging.
 - [ ] Ejecutar migraciones controladas y comprobar salud, imágenes, pedidos, inventario, reportes y cron.
 - [ ] Probar restauración aislada y revisar alertas antes de autorizar producción.
@@ -97,4 +97,4 @@ Restaurar con `pg_restore --no-owner --no-privileges --exit-on-error` en una bas
 
 Límites consultados el 21 de diciembre de 2026. Revalidarlos antes de contratar recursos.
 
-[Pages](https://developers.cloudflare.com/pages/platform/limits/) · [Workers](https://developers.cloudflare.com/workers/platform/limits/) · [R2 precios](https://developers.cloudflare.com/r2/pricing/) · [R2 API S3](https://developers.cloudflare.com/r2/get-started/s3/) · [Neon planes](https://neon.com/docs/introduction/plans) · [Render Free](https://render.com/docs/free) · [Render cron](https://render.com/docs/cronjobs).
+[Netlify Functions](https://docs.netlify.com/build/functions/configuration/) · [Variables Netlify](https://docs.netlify.com/build/environment-variables/overview/) · [Configuración Netlify](https://docs.netlify.com/build/configure-builds/file-based-configuration/) · [R2 precios](https://developers.cloudflare.com/r2/pricing/) · [R2 API S3](https://developers.cloudflare.com/r2/get-started/s3/) · [Neon planes](https://neon.com/docs/introduction/plans) · [Render Free](https://render.com/docs/free) · [Render cron](https://render.com/docs/cronjobs).
