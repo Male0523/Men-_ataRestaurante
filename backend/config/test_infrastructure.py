@@ -14,11 +14,22 @@ from django.core.management import call_command
 from django.db import DatabaseError
 from django.http import Http404
 from django.test import RequestFactory, TestCase, override_settings
-from django.urls import reverse
+from django.urls import path, reverse
+from psycopg import pq
 
-from config.infrastructure_views import health, legacy_media
+from config.infrastructure_views import (
+    _safe_pgconn_metadata,
+    health,
+    legacy_media,
+    staging_db_diagnostic,
+)
 from menus.models import Menu, MenuHistory
 from menus.services import activate_due_menus
+
+
+urlpatterns = [
+    path('api/__staging_db_diagnostic/', staging_db_diagnostic),
+]
 
 
 class InfrastructureTests(TestCase):
@@ -161,6 +172,203 @@ class InfrastructureTests(TestCase):
 
         self.assertEqual(response.status_code, 503)
         get_logger.assert_not_called()
+
+    def test_staging_db_diagnostic_requires_real_staging_gate(self):
+        env = {
+            'DB_NAME': 'test_db',
+            'DB_USER': 'test_user',
+            'DB_PASSWORD': 'test_password_only',
+            'DB_HOST': 'db.test.invalid',
+            'DB_PORT': '5432',
+            'STAGING_DB_NAME': 'test_db',
+            'STAGING_DB_HOST': 'db.test.invalid',
+        }
+        database = {
+            'default': {
+                'ENGINE': 'django.db.backends.postgresql',
+                'NAME': 'test_db',
+                'USER': 'test_user',
+                'PASSWORD': 'test_password_only',
+                'HOST': 'db.test.invalid',
+                'PORT': '5432',
+                'OPTIONS': {'sslmode': 'require'},
+            },
+        }
+
+        class FakeCursor:
+            def __init__(self):
+                self.queries = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query):
+                self.queries.append(query)
+
+            def fetchone(self):
+                return (1,)
+
+        class FakePgconn:
+            status = pq.ConnStatus.OK
+            needs_password = False
+
+        class FakePsycopgConnection:
+            pgconn = FakePgconn()
+
+        class FakeDatabaseWrapper:
+            instances = []
+
+            def __init__(self, config, alias):
+                self.config = config
+                self.alias = alias
+                self.connection = FakePsycopgConnection()
+                self.cursor_instance = FakeCursor()
+                self.closed = False
+                self.instances.append(self)
+
+            def cursor(self):
+                return self.cursor_instance
+
+            def close(self):
+                self.closed = True
+
+        with patch.dict(os.environ, env), \
+             override_settings(
+                 DJANGO_ENV='staging',
+                 STAGING_GATE_TOKEN='test-gate-token',
+                 ROOT_URLCONF='config.test_infrastructure',
+                 DATABASES=database,
+             ), \
+             patch(
+                 'config.infrastructure_views.PostgreSQLDatabaseWrapper',
+                 FakeDatabaseWrapper,
+             ):
+            denied = self.client.post('/api/__staging_db_diagnostic/')
+            self.assertEqual(denied.status_code, 404)
+            self.assertEqual(FakeDatabaseWrapper.instances, [])
+
+            allowed = self.client.post(
+                '/api/__staging_db_diagnostic/',
+                HTTP_X_ATA_STAGING_GATE='test-gate-token',
+            )
+
+        self.assertEqual(allowed.status_code, 200)
+        report = allowed.json()
+        self.assertTrue(report['checks']['django_env_staging'])
+        self.assertTrue(all(report['checks']['required_variables_present'].values()))
+        self.assertTrue(all(report['checks']['effective_database_matches_environment'].values()))
+        self.assertTrue(all(report['checks']['staging_markers_match'].values()))
+        self.assertTrue(report['connection_attempted'])
+        self.assertTrue(report['select_1_ok'])
+        self.assertEqual(report['pgconn'], {'state': 'ok', 'needs_password': False})
+        probe = FakeDatabaseWrapper.instances[-1]
+        self.assertEqual(probe.cursor_instance.queries, ['SELECT 1'])
+        self.assertEqual(probe.config['OPTIONS']['connect_timeout'], 5)
+        self.assertNotIn('connect_timeout', database['default']['OPTIONS'])
+        self.assertTrue(probe.closed)
+        self.assertNotIn('test_password_only', allowed.content.decode())
+        self.assertNotIn('db.test.invalid', allowed.content.decode())
+
+    def test_staging_db_diagnostic_skips_query_when_effective_user_or_port_mismatch(self):
+        env = {
+            'DB_NAME': 'test_db',
+            'DB_USER': 'test_user',
+            'DB_PASSWORD': 'test_password_only',
+            'DB_HOST': 'db.test.invalid',
+            'DB_PORT': '5432',
+            'STAGING_DB_NAME': 'test_db',
+            'STAGING_DB_HOST': 'db.test.invalid',
+        }
+        database = {
+            'default': {
+                'ENGINE': 'django.db.backends.postgresql',
+                'NAME': 'test_db',
+                'USER': 'different_test_user',
+                'PASSWORD': 'test_password_only',
+                'HOST': 'db.test.invalid',
+                'PORT': '6543',
+                'OPTIONS': {'sslmode': 'require'},
+            },
+        }
+        with patch.dict(os.environ, env), \
+             override_settings(
+                 DJANGO_ENV='staging',
+                 STAGING_GATE_TOKEN='test-gate-token',
+                 ROOT_URLCONF='config.test_infrastructure',
+                 DATABASES=database,
+             ), \
+             patch('config.infrastructure_views.PostgreSQLDatabaseWrapper') as wrapper:
+            response = self.client.post(
+                '/api/__staging_db_diagnostic/',
+                HTTP_X_ATA_STAGING_GATE='test-gate-token',
+            )
+
+        self.assertEqual(response.status_code, 503)
+        report = response.json()
+        self.assertFalse(report['checks']['effective_database_matches_environment']['user'])
+        self.assertFalse(report['checks']['effective_database_matches_environment']['port'])
+        self.assertFalse(report['connection_attempted'])
+        wrapper.assert_not_called()
+        self.assertNotIn('different_test_user', response.content.decode())
+
+    def test_staging_db_diagnostic_blocks_libpq_route_override(self):
+        env = {
+            'DB_NAME': 'test_db',
+            'DB_USER': 'test_user',
+            'DB_PASSWORD': 'test_password_only',
+            'DB_HOST': 'db.test.invalid',
+            'DB_PORT': '5432',
+            'STAGING_DB_NAME': 'test_db',
+            'STAGING_DB_HOST': 'db.test.invalid',
+            'PGHOSTADDR': '192.0.2.10',
+        }
+        database = {
+            'default': {
+                'ENGINE': 'django.db.backends.postgresql',
+                'NAME': 'test_db',
+                'USER': 'test_user',
+                'PASSWORD': 'test_password_only',
+                'HOST': 'db.test.invalid',
+                'PORT': '5432',
+                'OPTIONS': {'sslmode': 'require'},
+            },
+        }
+        with patch.dict(os.environ, env), \
+             override_settings(
+                 DJANGO_ENV='staging',
+                 STAGING_GATE_TOKEN='test-gate-token',
+                 ROOT_URLCONF='config.test_infrastructure',
+                 DATABASES=database,
+             ), \
+             patch('config.infrastructure_views.PostgreSQLDatabaseWrapper') as wrapper:
+            response = self.client.post(
+                '/api/__staging_db_diagnostic/',
+                HTTP_X_ATA_STAGING_GATE='test-gate-token',
+            )
+
+        self.assertEqual(response.status_code, 503)
+        report = response.json()
+        self.assertTrue(report['checks']['pg_variables_present']['PGHOSTADDR'])
+        self.assertFalse(report['checks']['libpq_route_overrides_clear'])
+        self.assertFalse(report['connection_attempted'])
+        wrapper.assert_not_called()
+        self.assertNotIn('192.0.2.10', response.content.decode())
+
+    def test_staging_db_diagnostic_handles_needs_password_property_failure(self):
+        class BrokenPgconn:
+            status = pq.ConnStatus.BAD
+
+            @property
+            def needs_password(self):
+                raise RuntimeError('must-not-be-read')
+
+        self.assertEqual(
+            _safe_pgconn_metadata(BrokenPgconn()),
+            {'state': 'bad', 'needs_password': None},
+        )
 
     def test_legacy_media_only_redirects_dish_keys(self):
         request = RequestFactory().get('/media/dishes/a.jpg')
