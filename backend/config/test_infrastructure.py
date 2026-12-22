@@ -1,5 +1,7 @@
 import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -46,6 +48,7 @@ class InfrastructureTests(TestCase):
             'phase': 'connection',
             'driver_exception': 'DriverFailure',
             'sqlstate': '08006',
+            'category': 'other',
         })
         self.assertNotIn('must-not-be-logged', captured.output[0])
 
@@ -73,6 +76,78 @@ class InfrastructureTests(TestCase):
         self.assertEqual(event['phase'], 'query')
         self.assertEqual(event['driver_exception'], 'DriverFailure')
         self.assertIsNone(event['sqlstate'])
+        self.assertEqual(event['category'], 'other')
+        self.assertNotIn('must-not-be-logged', captured.output[0])
+
+    @override_settings(DJANGO_ENV='staging')
+    def test_health_classifies_connection_failure_categories(self):
+        class AuthenticationFailure(Exception):
+            sqlstate = '28P01'
+
+        cases = (
+            ('dns', socket.gaierror(socket.EAI_AGAIN, 'must-not-be-logged')),
+            ('timeout', TimeoutError('must-not-be-logged')),
+            ('refused', ConnectionRefusedError('must-not-be-logged')),
+            ('tls', ssl.SSLError('must-not-be-logged')),
+            ('authentication', AuthenticationFailure('must-not-be-logged')),
+            ('other', RuntimeError('must-not-be-logged')),
+        )
+        request = RequestFactory().get('/health/')
+
+        for expected_category, driver_error in cases:
+            with self.subTest(category=expected_category):
+                intermediate = RuntimeError('must-not-be-logged')
+                intermediate.__cause__ = driver_error
+                error = DatabaseError('password=must-not-be-logged')
+                error.__cause__ = intermediate
+
+                with patch(
+                    'config.infrastructure_views.connection.ensure_connection',
+                    side_effect=error,
+                ), self.assertLogs('ata.http', level='ERROR') as captured:
+                    response = health(request)
+
+                self.assertEqual(response.status_code, 503)
+                event = json.loads(captured.output[0].split(':', 2)[2])
+                self.assertEqual(event['category'], expected_category)
+                self.assertNotIn('must-not-be-logged', captured.output[0])
+
+    @override_settings(DJANGO_ENV='staging')
+    def test_health_category_walk_handles_circular_exception_references(self):
+        first = RuntimeError('must-not-be-logged')
+        second = RuntimeError('must-not-be-logged')
+        first.__cause__ = second
+        second.__context__ = first
+        error = DatabaseError('password=must-not-be-logged')
+        error.__cause__ = first
+        request = RequestFactory().get('/health/')
+
+        with patch(
+            'config.infrastructure_views.connection.ensure_connection',
+            side_effect=error,
+        ), self.assertLogs('ata.http', level='ERROR') as captured:
+            response = health(request)
+
+        self.assertEqual(response.status_code, 503)
+        event = json.loads(captured.output[0].split(':', 2)[2])
+        self.assertEqual(event['category'], 'other')
+        self.assertNotIn('must-not-be-logged', captured.output[0])
+
+    @override_settings(DJANGO_ENV='staging')
+    def test_health_category_walk_checks_context_without_cause(self):
+        error = DatabaseError('password=must-not-be-logged')
+        error.__context__ = socket.gaierror(socket.EAI_AGAIN, 'must-not-be-logged')
+        request = RequestFactory().get('/health/')
+
+        with patch(
+            'config.infrastructure_views.connection.ensure_connection',
+            side_effect=error,
+        ), self.assertLogs('ata.http', level='ERROR') as captured:
+            response = health(request)
+
+        self.assertEqual(response.status_code, 503)
+        event = json.loads(captured.output[0].split(':', 2)[2])
+        self.assertEqual(event['category'], 'dns')
         self.assertNotIn('must-not-be-logged', captured.output[0])
 
     @override_settings(DJANGO_ENV='production')

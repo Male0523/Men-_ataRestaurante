@@ -3,6 +3,8 @@ import json
 import logging
 import mimetypes
 import re
+import socket
+import ssl
 from io import BytesIO
 from http.client import HTTPException
 
@@ -18,6 +20,41 @@ from botocore.exceptions import BotoCoreError, ClientError
 from .staging_storage import valid_dish_key
 from .staging_media_policy import IMAGE_TYPES, public_image_keys, public_image_url, staff_can_read_private
 from .media_delivery import LimitedFile, cache_flights, download_slots, image_cache, image_limits, public_asset_id, read_cache_prefix
+
+
+def _health_failure_category(error):
+    pending = [error]
+    seen = set()
+
+    while pending and len(seen) < 16:
+        current = pending.pop()
+        identity = id(current)
+        if identity in seen:
+            continue
+        seen.add(identity)
+
+        if isinstance(current, ssl.SSLError):
+            return 'tls'
+        if isinstance(current, socket.gaierror):
+            return 'dns'
+        if isinstance(current, (TimeoutError, socket.timeout)):
+            return 'timeout'
+        if isinstance(current, ConnectionRefusedError):
+            return 'refused'
+
+        sqlstate = getattr(current, 'sqlstate', None) or getattr(current, 'pgcode', None)
+        if isinstance(sqlstate, str) and re.fullmatch(r'[0-9A-Z]{5}', sqlstate):
+            if sqlstate.startswith('28'):
+                return 'authentication'
+
+        for nested in (
+            getattr(current, '__cause__', None),
+            getattr(current, '__context__', None),
+        ):
+            if nested is not None and id(nested) not in seen:
+                pending.append(nested)
+
+    return 'other'
 
 
 @require_safe
@@ -42,6 +79,7 @@ def health(request):
                 'phase': phase,
                 'driver_exception': driver_class,
                 'sqlstate': sqlstate,
+                'category': _health_failure_category(exc),
             }))
         return HttpResponse(status=503)
     return HttpResponse('ok', content_type='text/plain')
