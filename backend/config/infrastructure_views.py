@@ -1,6 +1,8 @@
 from pathlib import PurePosixPath
+import json
 import logging
 import mimetypes
+import re
 from io import BytesIO
 from http.client import HTTPException
 
@@ -21,10 +23,26 @@ from .media_delivery import LimitedFile, cache_flights, download_slots, image_ca
 @require_safe
 @never_cache
 def health(request):
+    phase = 'connection'
     try:
+        connection.ensure_connection()
         with connection.cursor() as cursor:
+            phase = 'query'
             cursor.execute('SELECT 1')
-    except DatabaseError:
+    except DatabaseError as exc:
+        if settings.DJANGO_ENV == 'staging':
+            driver_error = exc.__cause__ or exc
+            driver_class = type(driver_error).__name__
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', driver_class):
+                driver_class = 'DatabaseError'
+            sqlstate = getattr(driver_error, 'sqlstate', None) or getattr(driver_error, 'pgcode', None)
+            if not isinstance(sqlstate, str) or not re.fullmatch(r'[0-9A-Z]{5}', sqlstate):
+                sqlstate = None
+            logging.getLogger('ata.http').error(json.dumps({
+                'phase': phase,
+                'driver_exception': driver_class,
+                'sqlstate': sqlstate,
+            }))
         return HttpResponse(status=503)
     return HttpResponse('ok', content_type='text/plain')
 

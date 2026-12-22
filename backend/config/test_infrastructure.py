@@ -1,18 +1,20 @@
+import json
 import os
 import subprocess
 import sys
 from datetime import datetime, timedelta
 from io import StringIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from django.core.management import call_command
+from django.db import DatabaseError
 from django.http import Http404
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 
-from config.infrastructure_views import legacy_media
+from config.infrastructure_views import health, legacy_media
 from menus.models import Menu, MenuHistory
 from menus.services import activate_due_menus
 
@@ -23,6 +25,67 @@ class InfrastructureTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'ok')
         self.assertIn('no-store', response['Cache-Control'])
+
+    @override_settings(DJANGO_ENV='staging')
+    def test_health_logs_only_safe_connection_failure_metadata(self):
+        class DriverFailure(Exception):
+            sqlstate = '08006'
+
+        error = DatabaseError('password=must-not-be-logged')
+        error.__cause__ = DriverFailure('dsn=must-not-be-logged')
+        request = RequestFactory().get('/health/')
+
+        with patch('config.infrastructure_views.connection.ensure_connection', side_effect=error), \
+             self.assertLogs('ata.http', level='ERROR') as captured:
+            response = health(request)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.content, b'')
+        event = json.loads(captured.output[0].split(':', 2)[2])
+        self.assertEqual(event, {
+            'phase': 'connection',
+            'driver_exception': 'DriverFailure',
+            'sqlstate': '08006',
+        })
+        self.assertNotIn('must-not-be-logged', captured.output[0])
+
+    @override_settings(DJANGO_ENV='staging')
+    def test_health_query_failure_logs_validated_sqlstate_only(self):
+        class DriverFailure(Exception):
+            pgcode = '08006 unsafe-extra'
+
+        error = DatabaseError('password=must-not-be-logged')
+        error.__cause__ = DriverFailure('dsn=must-not-be-logged')
+        cursor = Mock()
+        cursor.__enter__ = Mock(return_value=cursor)
+        cursor.__exit__ = Mock(return_value=False)
+        cursor.execute.side_effect = error
+        request = RequestFactory().get('/health/')
+
+        with patch('config.infrastructure_views.connection.ensure_connection'), \
+             patch('config.infrastructure_views.connection.cursor', return_value=cursor), \
+             self.assertLogs('ata.http', level='ERROR') as captured:
+            response = health(request)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.content, b'')
+        event = json.loads(captured.output[0].split(':', 2)[2])
+        self.assertEqual(event['phase'], 'query')
+        self.assertEqual(event['driver_exception'], 'DriverFailure')
+        self.assertIsNone(event['sqlstate'])
+        self.assertNotIn('must-not-be-logged', captured.output[0])
+
+    @override_settings(DJANGO_ENV='production')
+    def test_health_does_not_emit_staging_diagnostics_in_production(self):
+        error = DatabaseError('must-not-be-logged')
+        request = RequestFactory().get('/health/')
+
+        with patch('config.infrastructure_views.connection.ensure_connection', side_effect=error), \
+             patch('config.infrastructure_views.logging.getLogger') as get_logger:
+            response = health(request)
+
+        self.assertEqual(response.status_code, 503)
+        get_logger.assert_not_called()
 
     def test_legacy_media_only_redirects_dish_keys(self):
         request = RequestFactory().get('/media/dishes/a.jpg')
